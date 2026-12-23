@@ -1,0 +1,3014 @@
+--[[
+	Snipe For Animals : script complet, interface maison
+	- Tout passe par le jeu lui-même : on MARCHE jusqu'à la ligne de tir, la lunette
+	  s'ouvre toute seule, on vise, on appuie sur le vrai bouton FIRE.
+	- Aucune téléportation ajoutée. Les animations de tir et de capture sont gardées.
+	Même script pour PC, tablette et téléphone : la mise en page suit l'écran.
+	Afficher / cacher : Ctrl droit, ou toucher la petite barre.
+]]
+
+local Players = game:GetService("Players")
+local RS = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+local PathfindingService = game:GetService("PathfindingService")
+local VirtualUser = game:GetService("VirtualUser")
+local GuiService = game:GetService("GuiService")
+
+if game.GameId ~= 10776692342 then
+	warn("[Snipe] Ce script est fait pour Snipe For Animals.")
+	return
+end
+
+local lp = Players.LocalPlayer
+local GUI_NAME = "SnipeCarnet"
+local guiRoot = (gethui and gethui()) or game:GetService("CoreGui")
+
+-- Une ancienne copie tourne encore : on la ferme proprement avant de démarrer.
+for _, old in guiRoot:GetChildren() do
+	if old.Name == GUI_NAME then
+		local stop = old:FindFirstChild("Stop")
+		if stop then
+			stop:Fire()
+		end
+		task.wait(0.15)
+		if old.Parent then
+			old:Destroy()
+		end
+	end
+end
+
+local t0 = os.clock()
+while not lp:GetAttribute("DataLoaded") and os.clock() - t0 < 30 do
+	task.wait(0.2)
+end
+
+local ClientF = lp:WaitForChild("PlayerScripts"):WaitForChild("Client")
+local Shared = RS:WaitForChild("Shared")
+local Remotes = RS:WaitForChild("Remotes")
+
+local G = {
+	Scope = require(ClientF.Scope),
+	Inv = require(ClientF.Inventory),
+	Cutscene = require(ClientF.ShotCutscene),
+	Eggs = require(Shared.Eggs),
+	Herd = require(Shared.Herd),
+	Clock = require(Shared.Clock),
+	Reach = require(Shared.ScopeReach),
+	Farm = require(Shared.Farm),
+	Guns = require(Shared.GunShop),
+	Station = require(Shared.AfkStation),
+	Weather = require(Shared.Weather),
+	Pass = require(Shared.ChristmasPass),
+	Rift = require(Shared.GoldMine.Schedule),
+	Luck = require(Shared.Luck),
+	Format = require(Shared.Format),
+}
+
+-- Appeler une fonction du jeu retire au fil l'accès à l'interface jusqu'au prochain
+-- yield : on remet les droits avant chaque modification de l'interface.
+local function elevate()
+	if setthreadidentity then
+		setthreadidentity(8)
+	end
+end
+elevate()
+
+local alive = true
+local conns = {}
+local function connect(sig, fn)
+	local c = sig:Connect(fn)
+	table.insert(conns, c)
+	return c
+end
+
+local function now()
+	return workspace:GetServerTimeNow()
+end
+
+local function short(n)
+	local ok, s = pcall(G.Format.short, n or 0)
+	return ok and s or tostring(n)
+end
+
+---------------------------------------------------------------------- réglages
+
+local CFG_FILE = "SnipeForAnimals.json"
+local S = {
+	autoHunt = false,
+	assist = false,
+	fireMode = "auto", -- auto | aim | trigger
+	aimSpeed = "naturel", -- doux | naturel | rapide
+	priority = "gain", -- gain | rarete | proche
+	anim = "full", -- full | skip
+	zones = {},
+	tiers = {},
+	species = {},
+	rareOnly = false, -- n'ouvre la lunette que pour un rare vu au radar
+	rareMin = "50", -- 1 chance sur N, ou plus rare
+	radarAlert = false,
+
+	autoPen = true,
+	autoSell = false,
+	sellTiers = {},
+	keepMut = { Silver = false, Gold = true, Ruby = true, Rainbow = true, Frost = true, Peppermint = true },
+	keepBig = true,
+
+	autoTrain = false,
+	autoBoost = true,
+	huntN = "3", -- captures avant d'aller s'entraîner
+	trainS = "60", -- secondes d'entraînement avant de retourner chasser
+	upDummy = false,
+	upGun = false,
+	upPen = false,
+
+	autoRift = false,
+	weatherFirst = true,
+	autoPass = false,
+
+	marker = true,
+	labels = false,
+	antiAfk = true,
+
+	device = "auto", -- auto | pc | phone
+	textSize = "m", -- s | m | l
+	pill = {}, -- place de la petite barre choisie par le joueur
+}
+
+pcall(function()
+	if isfile and isfile(CFG_FILE) then
+		local d = HttpService:JSONDecode(readfile(CFG_FILE))
+		for k, v in d do
+			if S[k] ~= nil and type(S[k]) == type(v) then
+				S[k] = v
+			end
+		end
+	end
+end)
+-- On ne démarre jamais une action tout seul au lancement.
+S.autoHunt, S.autoTrain, S.assist = false, false, false
+
+local saveAt = nil
+local function save()
+	saveAt = os.clock() + 0.6
+end
+
+---------------------------------------------------------------------- données
+
+local D = { zones = {}, tiers = {}, species = {}, tierOf = {}, zoneOf = {}, rank = {}, cash = {}, odds = {} }
+
+for i, t in G.Eggs.TierOrder do
+	D.rank[t] = i
+end
+
+do
+	local pools, mystery = G.Herd.pools()
+	local seen = {}
+	for i = 1, #G.Reach.StageRange do
+		local stage = workspace.Stages:FindFirstChild("Stage" .. i)
+		D.zones[i] = {
+			name = stage and stage:GetAttribute("StageName") or ("Zone " .. i),
+			laneZ = stage and stage:GetAttribute("LaneZ") or (28 + 96 * (i - 0.5)),
+			need = G.Reach.StageRange[i],
+		}
+		local function add(n)
+			if type(n) ~= "string" or D.zoneOf[n] then
+				return
+			end
+			local tier = G.Eggs.tierOf(n) or "?"
+			D.zoneOf[n] = i
+			D.tierOf[n] = tier
+			seen[tier] = true
+			local ok, c = pcall(G.Eggs.petCash, n)
+			D.cash[n] = ok and type(c) == "number" and c or (D.rank[tier] or 0)
+			local ok3, o = pcall(G.Herd.catchOdds, n)
+			D.odds[n] = ok3 and type(o) == "number" and o or 1
+			local ok2, s = pcall(G.Eggs.shown, n)
+			table.insert(D.species, { key = n, name = ok2 and s or n, tier = tier, zone = i })
+		end
+		for _, a in pools[i] or {} do
+			add(type(a) == "table" and a.name or a)
+		end
+		for _, n in mystery[i] or {} do
+			add(n)
+		end
+	end
+	for _, t in G.Eggs.TierOrder do
+		if seen[t] then
+			table.insert(D.tiers, t)
+		end
+	end
+end
+
+local TIER_COLOR = {
+	Common = Color3.fromRGB(190, 200, 195),
+	Uncommon = Color3.fromRGB(120, 220, 120),
+	Rare = Color3.fromRGB(90, 170, 255),
+	Epic = Color3.fromRGB(190, 120, 255),
+	Legendary = Color3.fromRGB(255, 190, 60),
+	Mythic = Color3.fromRGB(255, 95, 95),
+	Secret = Color3.fromRGB(255, 120, 200),
+	Ancient = Color3.fromRGB(215, 165, 105),
+	Divine = Color3.fromRGB(255, 235, 140),
+	Ethereal = Color3.fromRGB(130, 240, 235),
+	Cosmic = Color3.fromRGB(140, 130, 255),
+	Eternal = Color3.fromRGB(255, 150, 110),
+	Ascended = Color3.fromRGB(235, 245, 255),
+	Infinite = Color3.fromRGB(120, 255, 190),
+	Mystery = Color3.fromRGB(225, 110, 255),
+}
+
+---------------------------------------------------------------------- état
+
+local St = {
+	status = "Prêt. Choisis une action.",
+	target = nil,
+	pausedUntil = 0,
+	command = nil,
+	catches = 0,
+	sold = 0,
+	startMoney = lp:GetAttribute("Earned") or 0,
+	startT = os.clock(),
+	last = nil,
+	phase = "hunt",
+	phaseC = 0, -- captures dans cette phase de chasse
+	phaseS = 0, -- secondes réellement passées au mannequin
+	noTargetSince = nil,
+	riftShot = 0,
+	lastShot = 0,
+	miss = {},
+	cool = {},
+	walking = false,
+}
+
+local UI = {} -- rempli plus bas
+local function status(s)
+	St.status = s
+end
+local function toast(s, col)
+	if UI.toast then
+		UI.toast(s, col)
+	end
+end
+
+local function anySel(t)
+	for _, v in t do
+		if v then
+			return true
+		end
+	end
+	return false
+end
+
+local function charParts()
+	local c = lp.Character
+	local h = c and c:FindFirstChildOfClass("Humanoid")
+	local r = c and c:FindFirstChild("HumanoidRootPart")
+	if h and r and h.Health > 0 then
+		return h, r
+	end
+end
+
+local function inEvent()
+	return RS:GetAttribute("WorldEventActive") == true
+end
+local function training()
+	return lp:GetAttribute("AfkTraining") == true
+end
+local function inCutscene()
+	local ok, v = pcall(G.Cutscene.isPlaying)
+	return (ok and v) or G.Scope.inScene()
+end
+local function money()
+	return lp:GetAttribute("Money") or 0
+end
+local function canReach(z)
+	local ok, v = pcall(G.Reach.canShoot, lp, z)
+	return ok and v == true
+end
+local function press(btn)
+	if btn then
+		if firesignal then
+			firesignal(btn.Activated)
+		else
+			for _, c in getconnections(btn.Activated) do
+				c:Fire()
+			end
+		end
+	end
+end
+
+-- Le joueur bouge lui-même (clavier QWERTY/AZERTY, manette ou tactile).
+local MOVE_KEYS = {}
+for _, k in { "W", "A", "S", "D", "Z", "Q", "Up", "Down", "Left", "Right" } do
+	table.insert(MOVE_KEYS, Enum.KeyCode[k])
+end
+local function userMoving()
+	-- dans la lunette, ces touches servent au zoom et à la visée
+	if G.Scope.isActive() or UIS:GetFocusedTextBox() then
+		return false
+	end
+	for _, k in MOVE_KEYS do
+		if UIS:IsKeyDown(k) then
+			return true
+		end
+	end
+	if UIS.GamepadEnabled then
+		for _, i in UIS:GetGamepadState(Enum.UserInputType.Gamepad1) do
+			if i.KeyCode == Enum.KeyCode.Thumbstick1 and i.Position.Magnitude > 0.25 then
+				return true
+			end
+		end
+	end
+	return St.thumb ~= nil and St.thumb.moved
+end
+
+-- Sur téléphone, le joystick est à gauche : un doigt qui glisse là = le joueur marche.
+elevate()
+connect(UIS.InputBegan, function(i)
+	if i.UserInputType ~= Enum.UserInputType.Touch then
+		return
+	end
+	elevate()
+	local v = workspace.CurrentCamera.ViewportSize
+	local at = i.Position
+	if at.X < v.X * 0.45 and at.Y > v.Y * 0.3 and not (UI.covers and UI.covers(at)) then
+		St.thumb = { touch = i, from = at, moved = false }
+	end
+end)
+connect(UIS.InputChanged, function(i)
+	local th = St.thumb
+	if th and th.touch == i and (i.Position - th.from).Magnitude > 18 then
+		th.moved = true
+	end
+end)
+connect(UIS.InputEnded, function(i)
+	if St.thumb and St.thumb.touch == i then
+		St.thumb = nil
+	end
+end)
+
+---------------------------------------------------------------------- marche
+
+local Move = {}
+
+local function flat(a, b)
+	return ((a - b) * Vector3.new(1, 0, 1)).Magnitude
+end
+
+-- Conditions qui rendent la main tout de suite.
+local function mustStop()
+	if not alive or St.abort or inEvent() or inCutscene() then
+		return true
+	end
+	if userMoving() then
+		St.pausedUntil = os.clock() + 4
+		return true
+	end
+	return not charParts()
+end
+
+function Move.leg(goal, tol, stop)
+	for try = 1, 3 do
+		local hum, root = charParts()
+		if not hum then
+			return false
+		end
+		if flat(root.Position, goal) <= tol then
+			return true
+		end
+		local path = PathfindingService:CreatePath({ AgentRadius = 2.5, AgentHeight = 5, AgentCanJump = true })
+		local ok = pcall(path.ComputeAsync, path, root.Position, goal)
+		local pts
+		if ok and path.Status == Enum.PathStatus.Success then
+			pts = path:GetWaypoints()
+		else
+			pts = { { Position = goal, Action = Enum.PathWaypointAction.Walk } }
+		end
+		local stuck = false
+		for i, w in pts do
+			if i > 1 or #pts == 1 then
+				hum:MoveTo(w.Position)
+				if w.Action == Enum.PathWaypointAction.Jump then
+					hum.Jump = true
+				end
+				local lastPos, lastT = root.Position, os.clock()
+				local reach = i == #pts and tol or 2.2
+				while flat(root.Position, w.Position) > reach do
+					if stop and stop() then
+						hum:MoveTo(root.Position)
+						return true
+					end
+					if mustStop() then
+						if root.Parent then
+							hum:MoveTo(root.Position)
+						end
+						return false
+					end
+					if os.clock() - lastT > 0.9 then
+						if flat(root.Position, lastPos) < 1.5 then
+							hum.Jump = true
+							stuck = true
+							break
+						end
+						lastPos, lastT = root.Position, os.clock()
+						hum:MoveTo(w.Position)
+					end
+					task.wait()
+				end
+				if stuck then
+					break
+				end
+			end
+		end
+		if not stuck and flat(root.Position, goal) <= tol + 1 then
+			return true
+		end
+		task.wait(0.25)
+	end
+	return false
+end
+
+-- Quitte proprement la lunette ou l'entraînement avant de marcher.
+function Move.free()
+	if G.Scope.isActive() then
+		G.Scope.exit()
+		task.wait(0.35)
+	end
+	if training() then
+		Remotes.AfkLeave:FireServer()
+		local t = os.clock()
+		while training() and os.clock() - t < 3 do
+			task.wait(0.05)
+		end
+		task.wait(0.35)
+	end
+end
+
+local LINE_Z = 24
+function Move.to(goal, tol, stop)
+	Move.free()
+	local _, root = charParts()
+	if not root then
+		return false
+	end
+	St.walking = true
+	-- Depuis la ligne de tir on ressort d'abord côté base : on évite la porte d'événement
+	-- et on ne traverse pas la ligne en longueur.
+	if root.Position.Z > 14 and goal.Z < 14 then
+		local x = math.clamp(root.Position.X, -32, 32)
+		if not Move.leg(Vector3.new(x, 1, 7), 3) then
+			St.walking = false
+			return false
+		end
+	end
+	local ok = Move.leg(goal, tol or 3, stop)
+	St.walking = false
+	return ok
+end
+
+function Move.toLine()
+	Move.free()
+	local _, root = charParts()
+	if not root then
+		return false
+	end
+	if G.Scope.isActive() then
+		return true
+	end
+	-- Le jeu recentre toujours le tireur au milieu de la ligne : on y va à pied,
+	-- comme ça on ne voit aucun saut.
+	local x = math.random(-20, 20) / 10
+	St.walking = true
+	local ok = Move.leg(Vector3.new(x, 1, 7), 3)
+	if ok then
+		ok = Move.leg(Vector3.new(x, 1, LINE_Z), 1.5, G.Scope.isActive)
+	end
+	St.walking = false
+	if not ok then
+		return false
+	end
+	local t = os.clock()
+	while not G.Scope.isActive() and os.clock() - t < 2.5 and not mustStop() do
+		task.wait(0.05)
+	end
+	return G.Scope.isActive()
+end
+
+local Spots = {}
+function Spots.front()
+	return G.Farm.frontOf(lp.UserId).Position
+end
+function Spots.origin()
+	local st = workspace.AfkStations:FindFirstChild(tostring(lp.UserId))
+	local o = st and st:GetAttribute("Origin")
+	return o and o.Position
+end
+function Spots.pen()
+	local f = G.Farm.frontOf(lp.UserId)
+	for _ = 1, 12 do
+		local p = f * CFrame.new(math.random(-9, 9), 0, -math.random(11, 21))
+		local pos = Vector3.new(p.X, 1, p.Z)
+		local ok, inn = pcall(G.Farm.inside, lp.UserId, pos)
+		if ok and inn then
+			return pos
+		end
+	end
+	local p = f * CFrame.new(0, 0, -16)
+	return Vector3.new(p.X, 1, p.Z)
+end
+function Spots.pad(shop, pad, off)
+	local p = workspace.Spawn[shop][pad].Position
+	return p + Vector3.new(p.X < 0 and off or -off, 0, 0)
+end
+
+---------------------------------------------------------------------- tir
+
+local Hunt = {}
+
+-- Le jeu retire ce dossier pendant les animations de capture.
+local function herdFolder()
+	return workspace:FindFirstChild("HerdView")
+end
+local function herd()
+	local f = herdFolder()
+	return f and f:GetChildren() or {}
+end
+
+local rayParams = RaycastParams.new()
+rayParams.FilterType = Enum.RaycastFilterType.Include
+
+local function riftPart()
+	local r = workspace:FindFirstChild("GoldMineRift")
+	local t = r and r:FindFirstChild("RiftTarget")
+	if t and t:GetAttribute("Open") ~= false then
+		return t
+	end
+end
+
+function Hunt.riftReady()
+	if not S.autoRift then
+		return nil
+	end
+	local ok, open = pcall(G.Rift.open)
+	if not ok or not open or os.clock() - St.riftShot < 320 and St.riftShot > 0 then
+		return nil
+	end
+	local p = riftPart()
+	if p and canReach(p.Position.Z) then
+		return p
+	end
+end
+
+local function zoneAt(z)
+	return math.clamp(math.floor((z - 28) / 96) + 1, 1, #D.zones)
+end
+
+function Hunt.wanted(name, z)
+	local zone = zoneAt(z)
+	if anySel(S.zones) and not S.zones[tostring(zone)] then
+		return false
+	end
+	if anySel(S.tiers) and not S.tiers[D.tierOf[name] or "?"] then
+		return false
+	end
+	if anySel(S.species) and not S.species[name] then
+		return false
+	end
+	if S.rareOnly and (D.odds[name] or 1) < tonumber(S.rareMin) then
+		return false
+	end
+	return true
+end
+
+-- Au moins une zone choisie est à portée ?
+function Hunt.zoneReachable()
+	local any = anySel(S.zones)
+	for i, z in D.zones do
+		if (not any or S.zones[tostring(i)]) and canReach(z.laneZ - 32) then
+			return true
+		end
+	end
+	return false
+end
+
+local function valid(m)
+	if not m or not m.Parent then
+		return nil
+	end
+	local h = m:FindFirstChild("Hitbox")
+	if not h then
+		return nil
+	end
+	local p = h.Position
+	if math.abs(p.X) > 35 or not canReach(p.Z) then
+		return nil
+	end
+	local id = m:GetAttribute("HerdId")
+	local ms = id and St.miss[id]
+	if ms and ms.till and os.clock() < ms.till then
+		return nil
+	end
+	return h
+end
+
+---------------------------------------------------------------------- radar
+
+-- Le serveur envoie chaque animal qui apparaît dans les zones « regardées » (6 au plus),
+-- même sans lunette. On demande les zones utiles et on suit chaque animal jusqu'à sa sortie.
+local Radar = { list = {}, reach = {}, lane = {}, seen = 0, on = false }
+local FIELD = 104 -- largeur parcourue, grotte à grotte
+
+function Radar.add(e)
+	if type(e) ~= "table" or not e.Id or not e.Speed or not D.zoneOf[e.Name] then
+		return
+	end
+	local old = Radar.list[e.Id]
+	if old then
+		old.mut = e.Mutation or old.mut
+		return
+	end
+	local dur = FIELD / e.Speed
+	local a = {
+		id = e.Id,
+		e = e,
+		name = e.Name,
+		zone = D.zones[e.Stage] and e.Stage or D.zoneOf[e.Name],
+		z = e.Z,
+		mut = e.Mutation,
+		odds = D.odds[e.Name] or 1,
+		till = e.T0 + dur * 0.83, -- au-delà il rentre dans la grotte
+	}
+	if a.till < G.Clock.now() then
+		return
+	end
+	Radar.list[e.Id] = a
+	Radar.seen += 1
+	if S.radarAlert and a.odds >= tonumber(S.rareMin) and Radar.can(a) and Hunt.wanted(a.name, a.z) then
+		toast(Radar.label(a) .. " en " .. D.zones[a.zone].name, "accent")
+	end
+end
+
+function Radar.label(a)
+	local ok, n = pcall(G.Eggs.shown, a.name)
+	return (ok and n or a.name) .. (a.mut and " " .. a.mut or "") .. " (1 sur " .. short(a.odds) .. ")"
+end
+
+-- Une zone peut n'être à portée qu'en partie : on vérifie chaque file d'animaux.
+function Radar.can(a)
+	local v = Radar.lane[a.z]
+	if v == nil then
+		v = canReach(a.z + 2)
+		Radar.lane[a.z] = v
+	end
+	return v
+end
+
+function Radar.left(a)
+	return a.till - G.Clock.now()
+end
+
+-- Temps pour être en position de tir depuis l'endroit où on se trouve.
+function Radar.eta()
+	if G.Scope.isActive() then
+		return 1.2
+	end
+	local hum, root = charParts()
+	if not hum then
+		return 99
+	end
+	local d = flat(root.Position, Vector3.new(0, 1, 24))
+	return d * 1.3 / math.max(hum.WalkSpeed, 1) + (training() and 0.8 or 0) + 3.7
+end
+
+function Radar.score(a)
+	if S.priority == "gain" then
+		return math.log10((D.cash[a.name] or 1) + 1) * 1000 + a.odds / 100
+	end
+	return (D.rank[D.tierOf[a.name] or ""] or 0) * 1000 + math.min(a.odds, 99999) / 100
+end
+
+function Radar.best()
+	local eta = Radar.eta()
+	local best, bestS
+	for id, a in Radar.list do
+		local ms = St.miss[id]
+		if Radar.can(a) and not (ms and ms.till and os.clock() < ms.till) and Hunt.wanted(a.name, a.z) and Radar.left(a) > eta then
+			local sc = Radar.score(a)
+			if not bestS or sc > bestS then
+				best, bestS = a, sc
+			end
+		end
+	end
+	return best
+end
+
+-- Un rare attend : on lâche l'entraînement.
+function Radar.call()
+	return S.autoHunt and S.rareOnly and Radar.best() ~= nil
+end
+
+function Radar.zones()
+	local l, any = {}, anySel(S.zones)
+	for i = #D.zones, 1, -1 do
+		if #l < 6 and Radar.reach[i] and (not any or S.zones[tostring(i)]) then
+			table.insert(l, i)
+		end
+	end
+	return l
+end
+
+-- Les zones que le jeu lui-même est en train de regarder.
+function Radar.gameZones()
+	for _, c in getconnections(Remotes.HerdSpawn.OnClientEvent) do
+		local f = c.Function
+		if f and islclosure(f) and debug.info(f, "s"):find("CaveWalkers") then
+			for _, u in debug.getupvalues(f) do
+				if type(u) == "table" then
+					local l = {}
+					for k, v in u do
+						if type(k) == "number" and v == true then
+							table.insert(l, k)
+						end
+					end
+					return #l > 0 and l or nil
+				end
+			end
+		end
+	end
+end
+
+-- On rend au jeu sa propre liste (dans la lunette, à l'arrêt).
+function Radar.giveBack()
+	if Radar.sent then
+		Radar.sent = nil
+		local ok, l = pcall(Radar.gameZones)
+		if ok and l then
+			Remotes.HerdWatch:FireServer(l)
+		end
+	end
+end
+
+function Radar.wantedOn()
+	return S.rareOnly and (S.autoHunt or S.assist) or S.radarAlert or (UI.radarOpen and UI.radarOpen()) or false
+end
+
+connect(Remotes.HerdSpawn.OnClientEvent, function(e)
+	if Radar.on then
+		Radar.add(e)
+	end
+end)
+connect(Remotes.HerdKill.OnClientEvent, function(id)
+	if id then
+		Radar.list[id] = nil
+	end
+end)
+
+function Radar.step()
+	for i, z in D.zones do
+		Radar.reach[i] = canReach(z.laneZ - 32)
+	end
+	table.clear(Radar.lane)
+	local t = G.Clock.now()
+	for id, a in Radar.list do
+		if a.till < t then
+			Radar.list[id] = nil
+		end
+	end
+	elevate()
+	Radar.on = Radar.wantedOn()
+	if not Radar.on or G.Scope.isActive() then
+		Radar.giveBack()
+		return
+	end
+	if inEvent() or inCutscene() then
+		return
+	end
+	local l = Radar.zones()
+	local key = table.concat(l, ",")
+	if #l == 0 or key == Radar.sent and os.clock() - (Radar.sentT or 0) < 3 then
+		return
+	end
+	local fresh = key ~= Radar.sent
+	Radar.sent, Radar.sentT = key, os.clock()
+	Remotes.HerdWatch:FireServer(l)
+	if fresh then
+		-- les animaux déjà présents
+		for _, i in l do
+			local ok, cur = pcall(Remotes.HerdList.InvokeServer, Remotes.HerdList, i)
+			if ok and type(cur) == "table" then
+				for _, e in cur do
+					Radar.add(e)
+				end
+			end
+		end
+	end
+end
+
+task.spawn(function()
+	while alive do
+		local ok, err = pcall(Radar.step)
+		if not ok and err ~= Radar.err then
+			Radar.err = err
+			warn("[Snipe] radar : " .. tostring(err))
+		end
+		task.wait(0.25)
+	end
+end)
+
+local function modelOf(id)
+	for _, m in herd() do
+		if m:GetAttribute("HerdId") == id then
+			return m
+		end
+	end
+end
+
+function Hunt.pick()
+	local cam = workspace.CurrentCamera.CFrame
+	local best, bestS
+	for _, m in herd() do
+		local h = valid(m)
+		if h and Hunt.wanted(m.Name, h.Position.Z) then
+			local ang = math.acos(math.clamp(cam.LookVector:Dot((h.Position - cam.Position).Unit), -1, 1))
+			local s
+			if S.priority == "gain" then
+				s = math.log10((D.cash[m.Name] or 1) + 1) * 10 - ang
+			elseif S.priority == "rarete" then
+				s = (D.rank[D.tierOf[m.Name] or ""] or 0) * 10 - ang
+			else
+				s = -ang
+			end
+			-- un animal qui va sortir du terrain est moins intéressant
+			s -= math.max(0, math.abs(h.Position.X) - 28) * 0.3
+			if not bestS or s > bestS then
+				best, bestS = m, s
+			end
+		end
+	end
+	return best
+end
+
+local AIM = { doux = 4.5, naturel = 8.5, rapide = 17 }
+
+function Hunt.aimAt(pos, dt)
+	local st = debug.getupvalue(G.Scope.isActive, 1)
+	if type(st) ~= "table" or not st.yaw then
+		return
+	end
+	local cf = workspace.CurrentCamera.CFrame
+	local px, py = CFrame.lookAt(cf.Position, pos):ToOrientation()
+	local cx, cy = cf:ToOrientation()
+	local a = 1 - math.exp(-(AIM[S.aimSpeed] or 8.5) * dt)
+	st.yaw += math.atan2(math.sin(py - cy), math.cos(py - cy)) * a
+	st.pitch += (px - cx) * a
+	-- Ici zoomer fait avancer la caméra : on s'arrête un peu avant la cible,
+	-- sinon les animaux proches passent derrière nous.
+	if st.head and st.flyTo then
+		local way = (pos.Z - 55 - st.head.Position.Z) / math.max(st.flyTo, 1)
+		G.Scope.setZoomDrag(math.clamp(way, 0, 1))
+		St.zoomed = true
+	end
+end
+
+function Hunt.freeZoom()
+	if St.zoomed then
+		St.zoomed = false
+		pcall(G.Scope.setZoomDrag, nil)
+	end
+end
+
+function Hunt.under()
+	local folder = herdFolder()
+	if not folder then
+		return nil
+	end
+	local list = { folder }
+	local r = riftPart()
+	if r then
+		table.insert(list, r)
+	end
+	rayParams.FilterDescendantsInstances = list
+	local cf = workspace.CurrentCamera.CFrame
+	local hit = workspace:Raycast(cf.Position, cf.LookVector * 3000, rayParams)
+	if not hit then
+		return nil
+	end
+	if r and hit.Instance == r then
+		return r
+	end
+	local m = hit.Instance
+	while m and m.Parent ~= folder do
+		m = m.Parent
+	end
+	return m
+end
+
+function Hunt.fire(what)
+	if os.clock() - St.lastShot < 0.6 then
+		return
+	end
+	local hud = lp.PlayerGui:FindFirstChild("Hunt")
+	local btn = hud and hud:FindFirstChild("Fire", true)
+	if not btn then
+		return
+	end
+	St.lastShot = os.clock()
+	press(btn)
+	if what and what:IsA("BasePart") then
+		St.riftShot = os.clock()
+		toast("Tir sur la faille !", "accent")
+		return
+	end
+	local id = what and what:GetAttribute("HerdId")
+	if id then
+		task.delay(1.3, function()
+			-- toujours dans la lunette et l'animal est encore là : tir raté
+			if alive and G.Scope.isActive() and not inCutscene() and what.Parent then
+				local ms = St.miss[id] or { n = 0 }
+				ms.n += 1
+				if ms.n >= 2 then
+					ms.till = os.clock() + 6
+					ms.n = 0
+					if St.target == what then
+						St.target = nil
+					end
+				end
+				St.miss[id] = ms
+			end
+		end)
+	end
+end
+
+local lockT = 0
+connect(RunService.RenderStepped, function(dt)
+	if not alive then
+		return
+	end
+	if not (S.autoHunt or S.assist) or not G.Scope.isActive() or inCutscene() or inEvent() then
+		St.target = nil
+		St.ghost = nil
+		St.scopeT = nil
+		Hunt.freeZoom()
+		return
+	end
+	St.scopeT = St.scopeT or os.clock()
+	if os.clock() - St.lastShot < 0.45 then
+		return
+	end
+
+	if S.fireMode == "trigger" then
+		Hunt.freeZoom()
+		local u = Hunt.under()
+		St.target = u and u:IsA("Model") and u or nil
+		if u and (u:IsA("BasePart") and S.autoRift or u:IsA("Model") and valid(u) and Hunt.wanted(u.Name, u.Hitbox.Position.Z)) then
+			Hunt.fire(u)
+		end
+		return
+	end
+
+	local rift = Hunt.riftReady()
+	local pos
+	if rift then
+		St.target = rift
+		pos = rift.Position
+	else
+		local h = St.target and St.target:IsA("Model") and valid(St.target)
+		if not h or not Hunt.wanted(St.target.Name, h.Position.Z) then
+			lockT = 0
+			St.target = nil
+			local a = S.rareOnly and Radar.best()
+			if a then
+				local m = modelOf(a.id)
+				h = m and valid(m)
+				if h then
+					St.target = m
+				else
+					-- pas encore affiché par le jeu : on vise l'endroit où il marche
+					St.ghost = a
+					local cf = G.Herd.pose(a.e, G.Clock.now())
+					if cf then
+						Hunt.aimAt(cf.Position + Vector3.new(0, 4, 0), dt)
+					end
+					return
+				end
+			else
+				St.target = Hunt.pick()
+				h = St.target and valid(St.target)
+			end
+		end
+		St.ghost = nil
+		if not h then
+			return
+		end
+		pos = h.Position
+	end
+	Hunt.aimAt(pos, dt)
+	if Hunt.under() == St.target then
+		lockT += dt
+		if S.fireMode == "auto" and lockT > 0.12 and os.clock() - St.scopeT > 1.1 then
+			lockT = 0
+			Hunt.fire(St.target)
+		end
+	else
+		lockT = 0
+	end
+end)
+
+connect(Remotes.HerdKill.OnClientEvent, function(_, userId, animal, scale, mutation)
+	if userId ~= lp.UserId then
+		return
+	end
+	St.catches += 1
+	St.phaseC += 1
+	St.target = nil
+	local size
+	pcall(function()
+		size = G.Luck.sizeName(scale)
+	end)
+	local ok, nm = pcall(G.Eggs.shown, animal)
+	local parts = { ok and nm or tostring(animal) }
+	for _, x in { mutation or "", size or "" } do
+		if type(x) == "string" and x ~= "" then
+			table.insert(parts, x)
+		end
+	end
+	-- on attend la fin de l'animation pour dévoiler la capture
+	St.reveal = table.concat(parts, " ")
+end)
+
+local REFUS = {
+	Far = "Trop loin : il faut plus de portée (entraîne-toi).",
+	Tutorial = "Le tutoriel du jeu demande autre chose d'abord.",
+	Event = "Tir bloqué pendant l'événement.",
+	Line = "Il faut être sur la ligne de tir.",
+}
+connect(Remotes.HerdRefused.OnClientEvent, function(_, why)
+	if REFUS[why] and os.clock() > (St.cool.refus or 0) then
+		St.cool.refus = os.clock() + 8
+		toast(REFUS[why], "warn")
+	end
+	St.target = nil
+end)
+
+---------------------------------------------------------------------- écran de capture
+
+local function skipCutscene()
+	for _, c in getconnections(UIS.InputBegan) do
+		local f = c.Function
+		if f and islclosure(f) then
+			local ok, k = pcall(debug.getconstants, f)
+			if ok and table.find(k, "SKIPPING...") then
+				pcall(f, { UserInputType = Enum.UserInputType.MouseButton1, KeyCode = Enum.KeyCode.Unknown, Position = Vector3.zero }, false)
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function lineText(p)
+	local s = ""
+	for _, d in p:GetDescendants() do
+		if d:IsA("TextLabel") then
+			s ..= " " .. d.Text
+		end
+	end
+	return s:upper()
+end
+
+task.spawn(function()
+	local seen, since = nil, 0
+	while alive do
+		task.wait(0.1)
+		local g = lp.PlayerGui:FindFirstChild("ShotCutscene")
+		local p = g and g:FindFirstChild("PressLine", true)
+		if p and (S.autoHunt) then
+			if p ~= seen then
+				seen, since = p, os.clock()
+			end
+			local txt = lineText(p)
+			if txt:find("CONTINUE") then
+				if os.clock() - since > (S.anim == "full" and 1.8 or 0.15) then
+					p:Destroy()
+				end
+			elseif txt:find("TO SKIP") and S.anim == "skip" and os.clock() - since > 0.1 then
+				skipCutscene()
+				since = os.clock() + 1
+			end
+		else
+			seen = nil
+		end
+	end
+end)
+
+---------------------------------------------------------------------- enclos, vente
+
+local Pen = {}
+
+function Pen.info()
+	local st = G.Inv.state
+	local eq, minCash = 0, math.huge
+	for _, p in st.Pets do
+		if p.Equipped then
+			eq += 1
+			if not p.Boost then
+				minCash = math.min(minCash, p.Cash or 0)
+			end
+		end
+	end
+	return eq, st.MaxEquipped or 8, minCash
+end
+
+function Pen.improves(p)
+	local eq, max, min = Pen.info()
+	return not p.Equipped and (eq < max or (p.Cash or 0) > min)
+end
+
+function Pen.better()
+	for _, p in G.Inv.state.Pets do
+		if Pen.improves(p) then
+			return p
+		end
+	end
+end
+
+function Pen.sellable(p)
+	if p.Equipped or p.Favorite or p.Limited or p.Boost or type(p.Sell) ~= "number" then
+		return false
+	end
+	if not S.sellTiers[D.tierOf[p.Animal] or "?"] then
+		return false
+	end
+	if p.Mutation and S.keepMut[p.Mutation] then
+		return false
+	end
+	if S.keepBig and (p.Scale or 1) >= 5 then
+		return false
+	end
+	return not Pen.improves(p)
+end
+
+task.spawn(function()
+	while alive do
+		task.wait(0.8)
+		if S.autoSell and not inCutscene() and not inEvent() then
+			for _, p in table.clone(G.Inv.state.Pets) do
+				if not alive or not S.autoSell then
+					break
+				end
+				if Pen.sellable(p) then
+					G.Inv.send("Sell", p.Id)
+					St.sold += 1
+					task.wait(0.4)
+				end
+			end
+		end
+	end
+end)
+
+---------------------------------------------------------------------- améliorations
+
+local Up = {}
+
+local function ownedGuns()
+	local t = {}
+	for id in tostring(lp:GetAttribute("OwnedGuns") or "1"):gmatch("%d+") do
+		t[tonumber(id)] = true
+	end
+	return t
+end
+
+function Up.gun()
+	local own, best, bestOwn = ownedGuns(), nil, 0
+	for _, g in G.Guns.ById do
+		if own[g.Id] and g.Price then
+			bestOwn = math.max(bestOwn, g.Price)
+		end
+	end
+	for _, g in G.Guns.ById do
+		if not own[g.Id] and type(g.Price) == "number" and g.Price > bestOwn and g.Price <= money() then
+			local ok, on = pcall(G.Guns.onSale, g)
+			if ok and on and (not best or g.Price > best.Price) then
+				best = g
+			end
+		end
+	end
+	return best
+end
+
+function Up.dummyLevel()
+	local st = workspace.AfkStations:FindFirstChild(tostring(lp.UserId))
+	return lp:GetAttribute("AfkTargetLevel") or (st and st:GetAttribute("Level")) or 0
+end
+
+function Up.dummy()
+	local lv = Up.dummyLevel()
+	local n = G.Station.Levels[lv + 1]
+	if n and n.Price <= money() then
+		return lv + 1, n
+	end
+end
+
+function Up.pen()
+	local lv = (lp:GetAttribute("FarmLevel") or 1) + 1
+	local price = G.Farm.Prices[lv]
+	if price and price <= money() then
+		return lv, price
+	end
+end
+
+local function ready(k)
+	return os.clock() > (St.cool[k] or 0)
+end
+
+function Up.buyGun(g)
+	status("Je vais à l'armurerie : " .. g.Name)
+	if not Move.to(Spots.pad("GunShop", "GunShopPad", 9), 4) then
+		return
+	end
+	Remotes.GunShopBuy:FireServer(g.Id)
+	local t = os.clock()
+	while not ownedGuns()[g.Id] and os.clock() - t < 3 do
+		task.wait(0.1)
+	end
+	if ownedGuns()[g.Id] then
+		toast("Nouvelle arme : " .. g.Name, "ok")
+		if lp:GetAttribute("GunId") ~= g.Id then
+			Remotes.GunShopEquip:FireServer(g.Id)
+		end
+	else
+		St.cool.gun = os.clock() + 45
+	end
+	task.wait(0.4)
+end
+
+function Up.buyDummy(lv, n)
+	status("J'améliore le mannequin : " .. n.Name)
+	local o, f = Spots.origin(), Spots.front()
+	if not training() and not Move.to(o and o:Lerp(f, 0.55) or f, 2.5) then
+		return
+	end
+	Remotes.AfkUpgrade:FireServer(lv)
+	local t = os.clock()
+	while Up.dummyLevel() < lv and os.clock() - t < 3 do
+		task.wait(0.1)
+	end
+	if Up.dummyLevel() >= lv then
+		toast("Mannequin : " .. n.Name, "ok")
+	else
+		St.cool.dummy = os.clock() + 30
+	end
+end
+
+function Up.buyPen(lv)
+	status("J'agrandis l'enclos")
+	if not Move.to(Spots.front(), 3) then
+		return
+	end
+	Remotes.FarmUpgrade:FireServer()
+	local t = os.clock()
+	while (lp:GetAttribute("FarmLevel") or 1) < lv and os.clock() - t < 3 do
+		task.wait(0.1)
+	end
+	if (lp:GetAttribute("FarmLevel") or 1) >= lv then
+		toast("Enclos agrandi : niveau " .. lv, "ok")
+	else
+		St.cool.pen = os.clock() + 30
+	end
+end
+
+-- Bulles « x2 » pendant l'entraînement
+task.spawn(function()
+	while alive do
+		task.wait(0.35)
+		if S.autoBoost and training() then
+			local g = lp.PlayerGui:FindFirstChild("AfkStation")
+			local tap = g and g:FindFirstChild("Tap")
+			local b = tap and (tap:FindFirstChild("Button") or tap:FindFirstChildWhichIsA("GuiButton", true))
+			if b then
+				press(b)
+			end
+		end
+	end
+end)
+
+-- Pass de Noël : récompenses gratuites déjà gagnées
+task.spawn(function()
+	while alive do
+		task.wait(5)
+		if S.autoPass then
+			pcall(function()
+				local raw = lp:GetAttribute("ChristmasPass")
+				if not raw or not G.Pass.open(now()) then
+					return
+				end
+				local d = HttpService:JSONDecode(raw)
+				local r = Remotes.ChristmasPass
+				for i = 1, G.Pass.tier(d.XP or 0) do
+					if not G.Pass.claimed(d.Free, i) then
+						r:FireServer("Tier", "Free", i)
+						task.wait(0.5)
+					end
+				end
+				local function quests(kind, slots)
+					for i, m in slots or {} do
+						if type(m) == "table" and not m.Claimed and (m.Got or 0) >= (m.Goal or 1) then
+							r:FireServer(kind, i)
+							toast("Pass de Noël : quête récupérée", "ok")
+							task.wait(0.5)
+						end
+					end
+				end
+				quests("Quest", d.Slots)
+				quests("Daily", type(d.Daily) == "table" and d.Daily.Slots)
+			end)
+		end
+	end
+end)
+
+connect(lp.Idled, function()
+	if S.antiAfk then
+		VirtualUser:CaptureController()
+		VirtualUser:ClickButton2(Vector2.new())
+	end
+end)
+
+---------------------------------------------------------------------- cerveau
+
+local Brain = {}
+
+local function clock(s)
+	s = math.max(0, math.floor(s))
+	return string.format("%d:%02d", s // 60, s % 60)
+end
+
+-- Alternance : N captures, puis X secondes au mannequin, et on recommence.
+function Brain.setPhase(ph)
+	St.phase, St.phaseC, St.phaseS = ph, 0, 0
+	St.noTargetSince = nil
+end
+
+function Brain.both()
+	return S.autoHunt and S.autoTrain and not S.rareOnly
+end
+
+function Brain.cycle()
+	if not Brain.both() then
+		return nil
+	end
+	if St.phase == "hunt" then
+		return "Chasse " .. math.min(St.phaseC, tonumber(S.huntN)) .. "/" .. S.huntN
+	end
+	return "Entraînement " .. clock(math.ceil(tonumber(S.trainS) - St.phaseS))
+end
+
+-- Coupe la marche en cours pour changer d'activité tout de suite.
+function Brain.interrupt()
+	St.abort = true
+	task.delay(0.3, function()
+		St.abort = false
+	end)
+end
+
+function Brain.weather()
+	local ok, w = pcall(G.Weather.current)
+	return ok and w or nil
+end
+
+function Brain.train()
+	if training() then
+		local pts = short(lp:GetAttribute("ScopePoints") or 0)
+		if S.autoHunt and S.rareOnly then
+			status("Radar + entraînement, portée " .. pts)
+		else
+			status((Brain.both() and "Portée " or "Entraînement : portée ") .. pts)
+		end
+		St.phaseS += task.wait(0.4)
+		return
+	end
+	if Up.dummyLevel() < 1 then
+		local lv, n = Up.dummy()
+		if lv then
+			Up.buyDummy(lv, n)
+		else
+			status("Il faut 1 $ pour acheter le premier mannequin.")
+			task.wait(1)
+		end
+		return
+	end
+	local o = Spots.origin()
+	if not o then
+		status("Mannequin introuvable.")
+		task.wait(1)
+		return
+	end
+	status("Je marche vers le mannequin")
+	if Move.to(o, 1.2, function()
+		return training() or Radar.call()
+	end) then
+		if Radar.call() then
+			return
+		end
+		local t = os.clock()
+		while not training() and os.clock() - t < 2.5 do
+			task.wait(0.05)
+		end
+		if not training() then
+			-- le cercle n'a pas pris : on en sort et on revient
+			Move.to(Spots.front(), 3)
+		end
+	end
+end
+
+function Brain.hunt()
+	if not G.Scope.isActive() then
+		if G.Inv.heldPet and lp:GetAttribute("HeldPet") then
+			pcall(G.Inv.holdGun)
+			task.wait(0.2)
+		end
+		status("Je marche vers la ligne de tir")
+		St.noTargetSince = nil
+		if not Move.toLine() then
+			if not mustStop() then
+				local _, r = charParts()
+				if r then
+					Move.leg(Vector3.new(math.clamp(r.Position.X, -30, 30), 1, 6), 3)
+				end
+			end
+			task.wait(0.3)
+		end
+		return
+	end
+	local t = St.target
+	if t then
+		St.noTargetSince = nil
+		if t:IsA("BasePart") then
+			status("Faille ouverte : je vise le portail")
+		else
+			local ok, n = pcall(G.Eggs.shown, t.Name)
+			status((S.fireMode == "aim" and "À toi de tirer : " or "Cible : ") .. (ok and n or t.Name) .. " (" .. (D.tierOf[t.Name] or "?") .. ")")
+		end
+	else
+		St.noTargetSince = St.noTargetSince or os.clock()
+		status(S.fireMode == "trigger" and "Vise un animal, je tire" or "J'attends un animal qui correspond à tes choix")
+	end
+	task.wait(0.15)
+end
+
+-- Chasse aux rares : on n'ouvre la lunette que si le radar en voit un qu'on a le temps d'avoir.
+local WAIT_AT = Vector3.new(0, 1, 9)
+function Brain.rare()
+	if Hunt.riftReady() then
+		return Brain.hunt()
+	end
+	local a = Radar.best()
+	if G.Scope.isActive() then
+		if a or St.target then
+			St.idleT = nil
+			if St.target then
+				return Brain.hunt()
+			end
+			status("Rare repéré : " .. Radar.label(a))
+			return task.wait(0.1)
+		end
+		St.idleT = St.idleT or os.clock()
+		status("Plus de rare en vue, j'attends un peu")
+		if os.clock() - St.idleT > 3 then
+			St.idleT = nil
+			Move.to(WAIT_AT, 2)
+		end
+		return task.wait(0.1)
+	end
+	St.idleT = nil
+	if a then
+		if St.called ~= a.id then
+			St.called = a.id
+			toast("J'y vais : " .. Radar.label(a), "accent")
+		end
+		return Brain.hunt()
+	end
+	if S.autoTrain then
+		return Brain.train()
+	end
+	local _, root = charParts()
+	if root and flat(root.Position, WAIT_AT) > 5 then
+		status("Je me place près de la ligne")
+		Move.to(WAIT_AT, 2, Radar.call)
+		return
+	end
+	status("Radar actif, j'attends un animal à 1 sur " .. S.rareMin .. " ou plus rare")
+	task.wait(0.15)
+end
+
+function Brain.place()
+	local held = lp:GetAttribute("HeldPet")
+	local p = Pen.better()
+	if not p then
+		if held then
+			pcall(G.Inv.holdGun)
+			St.cool.place = os.clock() + 2
+		end
+		return false
+	end
+	local eq, max = Pen.info()
+	if held and eq < max then
+		status("Je pose l'animal dans l'enclos")
+		if Move.to(Spots.front(), 4) then
+			G.Inv.send("PlacePet", Spots.pen())
+			local t = os.clock()
+			while lp:GetAttribute("HeldPet") and os.clock() - t < 2 do
+				task.wait(0.05)
+			end
+		end
+	else
+		status("J'équipe les meilleurs animaux")
+		G.Inv.send("EquipBest")
+		task.wait(1)
+	end
+	if lp:GetAttribute("HeldPet") or Pen.better() then
+		St.cool.place = os.clock() + 8
+	end
+	return true
+end
+
+-- Le tutoriel du jeu bloque certaines actions : on le suit quand une automatisation tourne.
+function Brain.tutorial(step)
+	if step == 2 then
+		return Brain.place()
+	elseif step == 3 then
+		local lv, n = Up.dummy()
+		if lv then
+			Up.buyDummy(lv, n)
+			return true
+		end
+	elseif step == 4 then
+		Brain.train()
+		return true
+	elseif step == 5 then
+		status("Tutoriel : je quitte le mannequin")
+		if training() then
+			Move.free()
+		else
+			Brain.train()
+		end
+		task.wait(0.5)
+		return true
+	elseif step == 6 then
+		local g = Up.gun()
+		if g and ready("gun") then
+			Up.buyGun(g)
+			return true
+		end
+		status("Tutoriel : j'attends de quoi acheter l'arme")
+		task.wait(1)
+		return true
+	end
+	return false
+end
+
+function Brain.step()
+	if St.reveal and not inCutscene() then
+		St.last, St.reveal = St.reveal, nil
+		toast("Capturé : " .. St.last, "ok")
+	end
+	if St.command then
+		local c = St.command
+		St.command = nil
+		c()
+		return
+	end
+	local on = S.autoHunt or S.autoTrain
+	if inEvent() then
+		if on then
+			status("Événement en cours : je te laisse jouer")
+		end
+		return task.wait(0.5)
+	end
+	if not on and not (S.upDummy or S.upGun or S.upPen) then
+		if S.assist then
+			status(G.Scope.isActive() and "Aide à la visée active" or "Va sur la ligne de tir, je t'aide à viser")
+		else
+			status("Prêt. Choisis une action.")
+		end
+		return task.wait(0.25)
+	end
+	if inCutscene() then
+		status(St.reveal and "Capture en cours" or "J'ouvre la lunette")
+		return task.wait(0.15)
+	end
+	if not charParts() then
+		status("J'attends ton personnage")
+		return task.wait(0.5)
+	end
+	if userMoving() then
+		St.pausedUntil = os.clock() + 4
+	end
+	if os.clock() < St.pausedUntil then
+		status("Tu as la main, je reprends quand tu t'arrêtes")
+		return task.wait(0.2)
+	end
+
+	local tuto = lp:GetAttribute("Tutorial")
+	if on and type(tuto) == "number" and tuto >= 2 and tuto <= 6 then
+		if Brain.tutorial(tuto) then
+			return
+		end
+	end
+
+	if S.autoPen and ready("place") and not G.Scope.isActive() and (lp:GetAttribute("HeldPet") or Pen.better()) then
+		if Brain.place() then
+			return
+		end
+	end
+
+	if ready("shop") and not G.Scope.isActive() then
+		St.cool.shop = os.clock() + 1.5
+		if S.upDummy and ready("dummy") then
+			local lv, n = Up.dummy()
+			if lv then
+				return Up.buyDummy(lv, n)
+			end
+		end
+		if S.upGun and ready("gun") then
+			local g = Up.gun()
+			if g then
+				return Up.buyGun(g)
+			end
+		end
+		if S.upPen and ready("pen") then
+			local lv = Up.pen()
+			if lv then
+				return Up.buyPen(lv)
+			end
+		end
+	end
+	if not on then
+		status("J'attends de pouvoir acheter une amélioration")
+		return task.wait(0.4)
+	end
+
+	-- chasse ou entraînement ?
+	local want
+	local reach = Hunt.zoneReachable()
+	if S.autoHunt and S.rareOnly and (reach or not S.autoTrain) then
+		if not reach then
+			status("Zones choisies hors de portée : entraîne-toi ou change de zone")
+			return task.wait(0.6)
+		end
+		return Brain.rare()
+	end
+	if S.autoHunt and S.autoTrain then
+		local weather = S.weatherFirst and Brain.weather() ~= nil
+		if St.phase == "hunt" then
+			local empty = St.noTargetSince and os.clock() - St.noTargetSince > 15
+			if not reach then
+				Brain.setPhase("train")
+			elseif not weather and (St.phaseC >= tonumber(S.huntN) or empty) then
+				toast(empty and "Aucun animal voulu : entraînement" or "Au tour de l'entraînement", "accent")
+				Brain.setPhase("train")
+			end
+		elseif reach and (weather or St.phaseS >= tonumber(S.trainS) or Hunt.riftReady()) then
+			toast(weather and "Météo spéciale : on chasse" or "Au tour de la chasse", "accent")
+			Brain.setPhase("hunt")
+		end
+		want = St.phase
+	else
+		want = S.autoHunt and "hunt" or "train"
+	end
+
+	if want == "hunt" then
+		if not reach then
+			status("Zones choisies hors de portée : entraîne-toi ou change de zone")
+			return task.wait(0.6)
+		end
+		Brain.hunt()
+	else
+		Brain.train()
+	end
+end
+
+task.spawn(function()
+	while alive do
+		local ok, err = pcall(Brain.step)
+		if not ok then
+			warn("[Snipe] " .. tostring(err))
+			task.wait(1)
+		end
+		task.wait()
+	end
+end)
+
+local function command(name, fn)
+	St.command = function()
+		status(name)
+		St.pausedUntil = 0
+		fn()
+	end
+end
+
+---------------------------------------------------------------------- interface
+
+local C = {
+	bg = Color3.fromRGB(18, 28, 24),
+	side = Color3.fromRGB(23, 36, 30),
+	card = Color3.fromRGB(30, 46, 39),
+	raise = Color3.fromRGB(41, 62, 52),
+	line = Color3.fromRGB(52, 77, 65),
+	text = Color3.fromRGB(238, 243, 230),
+	mute = Color3.fromRGB(152, 174, 160),
+	accent = Color3.fromRGB(255, 122, 26),
+	ink = Color3.fromRGB(33, 16, 4),
+	ok = Color3.fromRGB(123, 216, 143),
+	warn = Color3.fromRGB(255, 196, 77),
+}
+local F = {
+	reg = Font.new("rbxasset://fonts/families/BuilderSans.json", Enum.FontWeight.Medium),
+	bold = Font.new("rbxasset://fonts/families/BuilderSans.json", Enum.FontWeight.Bold),
+	head = Font.new("rbxasset://fonts/families/Oswald.json", Enum.FontWeight.Bold),
+}
+
+local function mk(class, props, parent)
+	elevate()
+	local o = Instance.new(class)
+	for k, v in props do
+		o[k] = v
+	end
+	if o:IsA("GuiObject") then
+		o.BorderSizePixel = 0
+	end
+	if o:IsA("GuiButton") then
+		o.AutoButtonColor = false
+	end
+	o.Parent = parent
+	return o
+end
+local function round(o, r)
+	mk("UICorner", { CornerRadius = UDim.new(0, r or 8) }, o)
+	return o
+end
+local function pad(o, t, r, b, l)
+	mk("UIPadding", {
+		PaddingTop = UDim.new(0, t),
+		PaddingRight = UDim.new(0, r or t),
+		PaddingBottom = UDim.new(0, b or t),
+		PaddingLeft = UDim.new(0, l or r or t),
+	}, o)
+	return o
+end
+local function text(props, parent)
+	local p = {
+		BackgroundTransparency = 1,
+		FontFace = F.reg,
+		TextSize = 15,
+		TextColor3 = C.text,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		AutomaticSize = Enum.AutomaticSize.Y,
+		Size = UDim2.new(1, 0, 0, 0),
+		TextWrapped = true,
+	}
+	for k, v in props do
+		p[k] = v
+	end
+	return mk("TextLabel", p, parent)
+end
+local function tween(o, t, props)
+	elevate()
+	TweenService:Create(o, TweenInfo.new(t, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+end
+
+elevate()
+local gui = mk("ScreenGui", {
+	Name = GUI_NAME,
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	DisplayOrder = 200,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+}, nil)
+local stopEvent = mk("BindableEvent", { Name = "Stop" }, gui)
+
+-- Tout est posé sur ce cadre plein écran : la mise en page se calcule d'après sa taille.
+local stage = mk("Frame", { Name = "Ecran", Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 }, gui)
+
+-- phone : tactile ; tall : écran vertical ; cw : largeur utile d'une page
+local View = { phone = false, tall = false, cw = 442, scale = 1 }
+local layouts = {}
+local function onLayout(fn)
+	table.insert(layouts, fn)
+end
+
+local W, H = 640, 440
+local win = round(mk("Frame", {
+	Name = "Fenetre",
+	Size = UDim2.fromOffset(W, H),
+	Position = UDim2.new(0.5, 0, 0.5, 0),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	BackgroundColor3 = C.bg,
+	Active = true,
+	ClipsDescendants = true,
+}, stage), 14)
+mk("UIStroke", { Color = C.line, Thickness = 1.5 }, win)
+local scale = mk("UIScale", {}, win)
+
+local function isPhone(v)
+	if S.device ~= "auto" then
+		return S.device == "phone"
+	end
+	return UIS.TouchEnabled and not (UIS.MouseEnabled and UIS.KeyboardEnabled) or math.min(v.X, v.Y) < 500
+end
+
+local function relayout()
+	elevate()
+	local v = stage.AbsoluteSize
+	if v.X < 1 then
+		v = workspace.CurrentCamera.ViewportSize
+	end
+	local size = ({ s = 0.88, m = 1, l = 1.15 })[S.textSize] or 1
+	View.phone = isPhone(v)
+	View.tall = View.phone and v.Y > v.X
+	View.screen = v
+	local w, h, k
+	if View.phone then
+		-- Texte à taille normale : c'est la fenêtre qui prend la place de l'écran.
+		k = math.clamp(math.min(v.X, v.Y) / 375, 0.95, 1.35) * size
+		local topY = GuiService:GetGuiInset().Y -- on laisse les boutons Roblox libres
+		local freeY = v.Y - topY - 8
+		w = math.min((v.X - 16) / k, View.tall and 480 or 720)
+		h = math.min(freeY / k, View.tall and 600 or 440)
+		win.Position = UDim2.new(0.5, 0, 0, topY + freeY / 2)
+		View.cw = w - (View.tall and 0 or 112) - 28 - 24
+	else
+		k = math.clamp(math.min(v.X / 1150, v.Y / 640), 0.6, 1.25) * size
+		w, h = W, H
+		win.Position = UDim2.fromScale(0.5, 0.5)
+		View.cw = 442
+	end
+	View.scale, View.h = k, h
+	scale.Scale = k
+	win.Size = UDim2.fromOffset(w, h)
+	for _, f in layouts do
+		local ok, err = pcall(f, View.phone, View.tall)
+		if not ok then
+			warn("[Snipe] mise en page : " .. tostring(err))
+		end
+	end
+end
+local function cols(max, minW)
+	return View.phone and math.clamp(math.floor((View.cw + 6) / (minW + 6)), 1, max) or max
+end
+
+-- en-tête
+local top = mk("Frame", { Size = UDim2.new(1, 0, 0, 46), BackgroundTransparency = 1, Active = true }, win)
+local logo = mk("Frame", { Size = UDim2.fromOffset(22, 22), Position = UDim2.fromOffset(16, 12), BackgroundTransparency = 1 }, top)
+local ringO = round(mk("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1 }, logo), 11)
+mk("UIStroke", { Color = C.accent, Thickness = 2.5 }, ringO)
+round(mk("Frame", {
+	Size = UDim2.fromOffset(6, 6),
+	Position = UDim2.fromScale(0.5, 0.5),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	BackgroundColor3 = C.accent,
+}, logo), 3)
+local title = text({
+	Text = "Snipe For Animals",
+	FontFace = F.head,
+	TextSize = 21,
+	Size = UDim2.new(0, 260, 1, 0),
+	Position = UDim2.fromOffset(48, 0),
+	AutomaticSize = Enum.AutomaticSize.None,
+}, top)
+
+local function iconBtn(txt, x)
+	local b = round(mk("TextButton", {
+		Size = UDim2.fromOffset(30, 28),
+		Position = UDim2.new(1, x, 0, 9),
+		BackgroundColor3 = C.card,
+		Text = txt,
+		TextColor3 = C.mute,
+		TextSize = 17,
+		FontFace = F.bold,
+	}, top), 8)
+	b.MouseEnter:Connect(function()
+		if View.phone then
+			return
+		end
+		tween(b, 0.1, { BackgroundColor3 = C.raise, TextColor3 = C.text })
+	end)
+	b.MouseLeave:Connect(function()
+		tween(b, 0.1, { BackgroundColor3 = C.card, TextColor3 = C.mute })
+	end)
+	return b
+end
+local bClose = iconBtn("X", -42)
+local bMin = iconBtn("–", -78)
+local bStop = round(mk("TextButton", {
+	Size = UDim2.fromOffset(96, 28),
+	Position = UDim2.new(1, -184, 0, 9),
+	BackgroundColor3 = C.card,
+	Text = "Tout arrêter",
+	TextColor3 = C.text,
+	TextSize = 14,
+	FontFace = F.bold,
+}, top), 8)
+
+-- Sur téléphone, l'en-tête dit ce que fait le script : pas besoin du pied de fenêtre.
+local headL = text({
+	Size = UDim2.new(1, -46 - 206, 1, 0),
+	Position = UDim2.fromOffset(46, 0),
+	AutomaticSize = Enum.AutomaticSize.None,
+	TextSize = 14,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	Visible = false,
+}, top)
+onLayout(function(phone, tall)
+	title.Visible, headL.Visible = not phone, phone
+	bClose.Size = phone and UDim2.fromOffset(40, 36) or UDim2.fromOffset(30, 28)
+	bClose.Position = phone and UDim2.new(1, -46, 0, 5) or UDim2.new(1, -42, 0, 9)
+	bMin.Size = bClose.Size
+	bMin.Position = phone and UDim2.new(1, -92, 0, 5) or UDim2.new(1, -78, 0, 9)
+	bStop.Text = phone and tall and "Stop" or "Tout arrêter"
+	bStop.Size = phone and UDim2.fromOffset(tall and 60 or 100, 36) or UDim2.fromOffset(96, 28)
+	bStop.Position = phone and UDim2.new(1, tall and -158 or -198, 0, 5) or UDim2.new(1, -184, 0, 9)
+	headL.Size = UDim2.new(1, -46 - (tall and 164 or 206), 1, 0)
+end)
+
+-- déplacement
+do
+	local drag, from, pos
+	top.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			drag, from, pos = i, i.Position, win.Position
+		end
+	end)
+	connect(UIS.InputChanged, function(i)
+		if drag and (i.UserInputType == Enum.UserInputType.MouseMovement or i == drag) then
+			local d = i.Position - from
+			-- la barre du haut reste toujours attrapable
+			local v, half = stage.AbsoluteSize, win.AbsoluteSize / 2
+			local x = math.clamp(pos.X.Scale * v.X + pos.X.Offset + d.X, 60 - half.X, v.X - 60 + half.X)
+			local y = math.clamp(pos.Y.Scale * v.Y + pos.Y.Offset + d.Y, half.Y, v.Y - 40 + half.Y)
+			win.Position = UDim2.fromOffset(x, y)
+		end
+	end)
+	connect(UIS.InputEnded, function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			drag = nil
+		end
+	end)
+end
+
+-- navigation
+local side = mk("ScrollingFrame", {
+	BackgroundColor3 = C.side,
+	ScrollBarThickness = 0,
+	ScrollBarImageTransparency = 1,
+	CanvasSize = UDim2.new(),
+}, win)
+pad(side, 10, 10)
+local sideL = mk("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, side)
+local body = mk("Frame", {
+	BackgroundTransparency = 1,
+}, win)
+
+-- pied : ce que le script fait en ce moment
+local foot = mk("Frame", { Size = UDim2.new(1, 0, 0, 40), Position = UDim2.new(0, 0, 1, -40), BackgroundColor3 = C.card }, win)
+round(foot, 14)
+mk("Frame", { Size = UDim2.new(1, 0, 0, 14), BackgroundColor3 = C.card }, foot)
+local dot = round(mk("Frame", { ZIndex = 2, Size = UDim2.fromOffset(9, 9), Position = UDim2.new(0, 18, 0.5, -4), BackgroundColor3 = C.mute }, foot), 5)
+local footL = text({
+	ZIndex = 2,
+	Size = UDim2.new(1, -270, 1, 0),
+	Position = UDim2.fromOffset(38, 0),
+	AutomaticSize = Enum.AutomaticSize.None,
+	TextWrapped = false,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+}, foot)
+local footR = text({
+	ZIndex = 2,
+	Size = UDim2.new(0, 220, 1, 0),
+	Position = UDim2.new(1, -234, 0, 0),
+	AutomaticSize = Enum.AutomaticSize.None,
+	TextXAlignment = Enum.TextXAlignment.Right,
+	TextColor3 = C.mute,
+	TextSize = 14,
+}, foot)
+
+onLayout(function(phone, tall)
+	foot.Visible = not phone
+	local f, w = phone and 0 or 40, phone and 112 or 142
+	local sp = side:FindFirstChildOfClass("UIPadding")
+	local px = UDim.new(0, phone and 5 or 10)
+	sp.PaddingTop, sp.PaddingBottom, sp.PaddingLeft, sp.PaddingRight = px, px, px, px
+	if tall then
+		-- écran vertical : onglets en haut, à faire glisser
+		side.Size, side.Position = UDim2.new(1, 0, 0, 48), UDim2.fromOffset(0, 46)
+		body.Size, body.Position = UDim2.new(1, 0, 1, -94), UDim2.fromOffset(0, 94)
+		sideL.FillDirection = Enum.FillDirection.Horizontal
+		side.ScrollingDirection = Enum.ScrollingDirection.X
+		side.AutomaticCanvasSize = Enum.AutomaticSize.X
+	else
+		side.Size, side.Position = UDim2.new(0, w, 1, -46 - f), UDim2.fromOffset(0, 46)
+		body.Size, body.Position = UDim2.new(1, -w, 1, -46 - f), UDim2.fromOffset(w, 46)
+		sideL.FillDirection = Enum.FillDirection.Vertical
+		side.ScrollingDirection = Enum.ScrollingDirection.Y
+		side.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	end
+end)
+
+local pages, tabs, refreshers = {}, {}, {}
+local function showTab(name)
+	for n, p in pages do
+		local on = n == name
+		p.Visible = on
+		tween(tabs[n], 0.12, { BackgroundTransparency = on and 0 or 1, TextColor3 = on and C.text or C.mute })
+		tabs[n].Bar.Visible = on
+	end
+end
+local function page(name)
+	local b = round(mk("TextButton", {
+		Size = UDim2.new(1, 0, 0, 36),
+		BackgroundColor3 = C.raise,
+		BackgroundTransparency = 1,
+		Text = "   " .. name,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextColor3 = C.mute,
+		TextSize = 16,
+		FontFace = F.bold,
+	}, side), 8)
+	round(mk("Frame", {
+		Name = "Bar",
+		Size = UDim2.fromOffset(3, 18),
+		Position = UDim2.new(0, 0, 0.5, -9),
+		BackgroundColor3 = C.accent,
+		Visible = false,
+	}, b), 2)
+	local p = mk("ScrollingFrame", {
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		ScrollBarThickness = 4,
+		ScrollBarImageColor3 = C.line,
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+		CanvasSize = UDim2.new(),
+		Visible = false,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+	}, body)
+	pad(p, 12, 16, 16, 14)
+	local bar = b.Bar
+	onLayout(function(phone, tall)
+		b.Text = (tall and "" or phone and "  " or "   ") .. (phone and name == "Enclos et vente" and "Enclos" or name)
+		b.TextXAlignment = tall and Enum.TextXAlignment.Center or Enum.TextXAlignment.Left
+		b.TextSize = phone and 15 or 16
+		b.Size = tall and UDim2.fromOffset(96, 38) or UDim2.new(1, 0, 0, phone and math.clamp((View.h - 77) / 6, 31, 40) or 36)
+		bar.Size = tall and UDim2.fromOffset(28, 3) or UDim2.fromOffset(3, 18)
+		bar.Position = tall and UDim2.new(0.5, -14, 1, -3) or UDim2.new(0, 0, 0.5, -9)
+		p.ScrollBarThickness = phone and 6 or 4
+		local q = p:FindFirstChildOfClass("UIPadding")
+		q.PaddingLeft = UDim.new(0, phone and 12 or 14)
+		q.PaddingTop = UDim.new(0, phone and 8 or 12)
+	end)
+	mk("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, p)
+	pages[name], tabs[name] = p, b
+	b.Activated:Connect(function()
+		showTab(name)
+	end)
+	return p
+end
+
+local function heading(p, t)
+	local l = text({ Text = t, FontFace = F.head, TextSize = 17, TextColor3 = C.text }, p)
+	pad(l, 8, 0, 0, 2)
+	return l
+end
+local function card(p)
+	local c = round(mk("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundColor3 = C.card }, p), 10)
+	pad(c, 10, 12)
+	mk("UIListLayout", { Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder }, c)
+	return c
+end
+
+local function toggle(p, label, desc, key, onChange)
+	local row = mk("TextButton", { Text = "", Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, p)
+	local col = mk("Frame", { Size = UDim2.new(1, -58, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, row)
+	mk("UIListLayout", { Padding = UDim.new(0, 1) }, col)
+	text({ Text = label, FontFace = F.bold, TextSize = 16 }, col)
+	if desc then
+		text({ Text = desc, TextColor3 = C.mute, TextSize = 14 }, col)
+	end
+	local tr = round(mk("Frame", { Size = UDim2.fromOffset(42, 23), Position = UDim2.new(1, -42, 0, 0), BackgroundColor3 = C.line }, row), 12)
+	local rp = pad(row, 0)
+	onLayout(function(phone)
+		local y = UDim.new(0, phone and 7 or 0) -- ligne plus haute sous le doigt
+		local u = rp:FindFirstChildOfClass("UIPadding")
+		u.PaddingTop, u.PaddingBottom = y, y
+	end)
+	local kn = round(mk("Frame", { Size = UDim2.fromOffset(17, 17), Position = UDim2.fromOffset(3, 3), BackgroundColor3 = C.text }, tr), 9)
+	local function r()
+		local on = S[key]
+		tween(tr, 0.13, { BackgroundColor3 = on and C.accent or C.line })
+		tween(kn, 0.13, { Position = UDim2.fromOffset(on and 22 or 3, 3) })
+	end
+	r()
+	table.insert(refreshers, r)
+	row.Activated:Connect(function()
+		S[key] = not S[key]
+		r()
+		save()
+		if onChange then
+			onChange(S[key])
+		end
+	end)
+	return row
+end
+
+local function segment(p, label, opts, key, onChange)
+	local box = mk("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, p)
+	mk("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, box)
+	text({ Text = label, FontFace = F.bold, TextSize = 16 }, box)
+	local bar = round(mk("Frame", { Size = UDim2.new(1, 0, 0, 32), BackgroundColor3 = C.bg }, box), 8)
+	pad(bar, 3)
+	onLayout(function(phone)
+		bar.Size = UDim2.new(1, 0, 0, phone and 42 or 32)
+	end)
+	mk("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, bar)
+	local btns = {}
+	local function r()
+		for v, b in btns do
+			local on = S[key] == v
+			tween(b, 0.12, { BackgroundTransparency = on and 0 or 1, TextColor3 = on and C.ink or C.mute })
+		end
+	end
+	for _, o in opts do
+		local b = round(mk("TextButton", {
+			Size = UDim2.new(1 / #opts, -math.ceil(3 * (#opts - 1) / #opts), 1, 0),
+			BackgroundColor3 = C.accent,
+			BackgroundTransparency = 1,
+			Text = o[2],
+			TextSize = 14,
+			TextWrapped = true,
+			FontFace = F.bold,
+			TextColor3 = C.mute,
+		}, bar), 6)
+		btns[o[1]] = b
+		b.Activated:Connect(function()
+			S[key] = o[1]
+			r()
+			save()
+			if onChange then
+				onChange()
+			end
+		end)
+	end
+	r()
+	table.insert(refreshers, r)
+	return box
+end
+
+-- Puces à choix multiples. Rien de coché = tout.
+local function chips(p, label, items, set, emptyTxt, maxCols, after)
+	local box = mk("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, p)
+	mk("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, box)
+	local head = mk("Frame", { Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1 }, box)
+	text({ Text = label, FontFace = F.bold, TextSize = 16, Size = UDim2.new(0.5, 0, 1, 0), AutomaticSize = Enum.AutomaticSize.None }, head)
+	local clear = mk("TextButton", {
+		Size = UDim2.new(0.5, 0, 1, 0),
+		Position = UDim2.fromScale(0.5, 0),
+		BackgroundTransparency = 1,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		TextSize = 14,
+		FontFace = F.reg,
+		TextColor3 = C.mute,
+		Text = "",
+	}, head)
+	local grid = mk("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, box)
+	local gl = mk("UIGridLayout", { CellPadding = UDim2.fromOffset(6, 6), SortOrder = Enum.SortOrder.LayoutOrder }, grid)
+	onLayout(function(phone)
+		local n = cols(maxCols, maxCols >= 4 and 96 or 126)
+		gl.CellSize = UDim2.new(1 / n, -math.ceil(6 * (n - 1) / n), 0, phone and 40 or 30)
+		head.Size = UDim2.new(1, 0, 0, phone and 30 or 20)
+	end)
+	local list = {}
+	local function r()
+		local n = 0
+		for _, it in list do
+			local on = set[it.key] == true
+			if on then
+				n += 1
+			end
+			local vis = not it.show or it.show()
+			local dim = it.dim ~= nil and it.dim()
+			local rt = it.right and it.right()
+			elevate()
+			it.btn.Visible = vis
+			it.btn.BackgroundColor3 = on and C.accent or C.raise
+			it.lab.TextColor3 = on and C.ink or (dim and C.mute or C.text)
+			it.lab.TextTransparency = (not on and dim) and 0.25 or 0
+			if it.pip then
+				it.pip.BackgroundColor3 = on and C.ink or it.color
+			end
+			if it.right then
+				it.rl.Text = rt
+				it.rl.TextColor3 = on and C.ink or C.mute
+			end
+		end
+		clear.Text = n == 0 and emptyTxt or (n .. " choix · effacer")
+		clear.TextColor3 = n == 0 and C.mute or C.accent
+	end
+	for i, it in items do
+		local b = round(mk("TextButton", { Text = "", LayoutOrder = i, BackgroundColor3 = C.raise }, grid), 7)
+		local x = 9
+		if it.color then
+			it.pip = round(mk("Frame", { Size = UDim2.fromOffset(8, 8), Position = UDim2.new(0, 9, 0.5, -4), BackgroundColor3 = it.color }, b), 4)
+			x = 23
+		end
+		it.lab = text({
+			Text = it.name,
+			TextSize = 14,
+			Position = UDim2.fromOffset(x, 0),
+			Size = UDim2.new(1, -x - (it.right and 44 or 5), 1, 0),
+			AutomaticSize = Enum.AutomaticSize.None,
+			TextWrapped = false,
+			TextTruncate = Enum.TextTruncate.AtEnd,
+		}, b)
+		if it.right then
+			it.rl = text({
+				Text = "",
+				TextSize = 12,
+				Position = UDim2.new(1, -48, 0, 0),
+				Size = UDim2.new(0, 41, 1, 0),
+				AutomaticSize = Enum.AutomaticSize.None,
+				TextXAlignment = Enum.TextXAlignment.Right,
+			}, b)
+		end
+		it.btn = b
+		table.insert(list, it)
+		b.Activated:Connect(function()
+			set[it.key] = not set[it.key] or nil
+			St.target = nil
+			r()
+			save()
+			if after then
+				after()
+			end
+		end)
+	end
+	clear.Activated:Connect(function()
+		table.clear(set)
+		St.target = nil
+		r()
+		save()
+		if after then
+			after()
+		end
+	end)
+	r()
+	table.insert(refreshers, r)
+	return box, r
+end
+
+local function button(p, label, fn, primary)
+	local b = round(mk("TextButton", {
+		Size = UDim2.new(1, 0, 0, 32),
+		BackgroundColor3 = primary and C.accent or C.raise,
+		Text = label,
+		TextSize = 15,
+		TextWrapped = true,
+		FontFace = F.bold,
+		TextColor3 = primary and C.ink or C.text,
+	}, p), 8)
+	b.MouseEnter:Connect(function()
+		if View.phone then
+			return
+		end
+		tween(b, 0.1, { BackgroundTransparency = 0.2 })
+	end)
+	b.MouseLeave:Connect(function()
+		tween(b, 0.1, { BackgroundTransparency = 0 })
+	end)
+	b.Activated:Connect(fn)
+	return b
+end
+local function grid2(p, maxCols)
+	local g = mk("Frame", { Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1 }, p)
+	local gl = mk("UIGridLayout", { CellPadding = UDim2.fromOffset(6, 6), SortOrder = Enum.SortOrder.LayoutOrder }, g)
+	onLayout(function(phone)
+		local n = cols(maxCols, 130)
+		gl.CellSize = UDim2.new(1 / n, -math.ceil(6 * (n - 1) / n), 0, phone and 44 or 32)
+	end)
+	return g
+end
+
+local live = {} -- textes mis à jour en continu
+local function info(p, label, fn)
+	local row = mk("Frame", { Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1 }, p)
+	text({ Text = label, TextColor3 = C.mute, Size = UDim2.new(0.42, 0, 1, 0), AutomaticSize = Enum.AutomaticSize.None }, row)
+	local v = text({
+		Text = "",
+		FontFace = F.bold,
+		Size = UDim2.new(0.58, 0, 1, 0),
+		Position = UDim2.fromScale(0.42, 0),
+		AutomaticSize = Enum.AutomaticSize.None,
+		TextXAlignment = Enum.TextXAlignment.Right,
+		TextWrapped = false,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+	}, row)
+	table.insert(live, function()
+		local ok, s, col = pcall(fn)
+		elevate()
+		v.Text = ok and tostring(s) or "–"
+		v.TextColor3 = ok and col or C.text
+	end)
+end
+
+function UI.refresh()
+	for _, r in refreshers do
+		r()
+	end
+end
+
+-- messages courts
+local toasts = mk("Frame", {
+	Size = UDim2.new(0, 320, 1, -120),
+	Position = UDim2.new(1, -16, 0, 60),
+	AnchorPoint = Vector2.new(1, 0),
+	BackgroundTransparency = 1,
+}, stage)
+local toastL = mk("UIListLayout", { Padding = UDim.new(0, 6), HorizontalAlignment = Enum.HorizontalAlignment.Right }, toasts)
+do
+	local ts = mk("UIScale", {}, toasts)
+	onLayout(function(phone)
+		ts.Scale = phone and View.scale or 1
+		-- téléphone : en bas au milieu, pour ne pas cacher les boutons de la fenêtre
+		toasts.AnchorPoint = phone and Vector2.new(0.5, 1) or Vector2.new(1, 0)
+		toasts.Position = phone and UDim2.new(0.5, 0, 1, -10) or UDim2.new(1, -16, 0, 60)
+		toasts.Size = phone and UDim2.fromOffset(340, 150) or UDim2.new(0, 320, 1, -120)
+		toastL.HorizontalAlignment = phone and Enum.HorizontalAlignment.Center or Enum.HorizontalAlignment.Right
+		toastL.VerticalAlignment = phone and Enum.VerticalAlignment.Bottom or Enum.VerticalAlignment.Top
+	end)
+end
+function UI.toast(s, kind)
+	local f = round(mk("Frame", { Size = UDim2.new(0, 0, 0, 34), AutomaticSize = Enum.AutomaticSize.X, BackgroundColor3 = C.bg }, toasts), 8)
+	mk("UIStroke", { Color = C[kind or "ok"] or C.ok, Thickness = 1.5 }, f)
+	pad(f, 0, 12)
+	text({
+		Text = s,
+		FontFace = F.bold,
+		Size = UDim2.new(0, 0, 1, 0),
+		AutomaticSize = Enum.AutomaticSize.X,
+		TextWrapped = false,
+	}, f)
+	task.delay(4, function()
+		f:Destroy()
+	end)
+end
+
+------------------------------------------------------------ onglet Chasse
+do
+	local p = page("Chasse")
+	local c = card(p)
+	toggle(c, "Chasse auto", "Marche jusqu'à la ligne, vise, tire, ramène l'animal, recommence.", "autoHunt", function(on)
+		St.pausedUntil = 0
+		Brain.setPhase(on and "hunt" or "train")
+		if on then
+			S.assist = false
+			UI.refresh()
+			UI.setOpen(false) -- la petite barre laisse voir le viseur
+		end
+	end)
+	toggle(c, "Aide quand je joue moi-même", "Tu vas sur la ligne toi-même, le script applique seulement ta façon de tirer.", "assist", function(on)
+		if on then
+			S.autoHunt = false
+			UI.refresh()
+			UI.setOpen(false)
+		end
+	end)
+
+	heading(p, "Façon de tirer")
+	c = card(p)
+	segment(c, "Qui fait quoi", { { "auto", "Visée + tir auto" }, { "aim", "Il vise, je tire" }, { "trigger", "Je vise, il tire" } }, "fireMode")
+	segment(c, "Vitesse de visée", { { "doux", "Douce" }, { "naturel", "Naturelle" }, { "rapide", "Rapide" } }, "aimSpeed")
+	segment(c, "Animations de capture", { { "full", "Complètes" }, { "skip", "Accélérées" } }, "anim")
+	text({ Text = "Le jeu n'accélère que les captures que tu as déjà vues (même animal, même taille).", TextColor3 = C.mute, TextSize = 13 }, c)
+
+	heading(p, "Sur quoi tirer")
+	c = card(p)
+	segment(c, "Priorité", { { "gain", "Rapporte le plus" }, { "rarete", "Plus rare" }, { "proche", "Plus proche du viseur" } }, "priority")
+	local spRefresh
+	local zi = {}
+	for i, z in D.zones do
+		table.insert(zi, {
+			key = tostring(i),
+			name = i .. ". " .. z.name,
+			dim = function()
+				return not canReach(z.laneZ - 32)
+			end,
+			right = function()
+				return canReach(z.laneZ - 32) and "" or short(z.need)
+			end,
+		})
+	end
+	chips(c, "Zones", zi, S.zones, "Toutes les zones à portée", 3, function()
+		if spRefresh then
+			spRefresh()
+		end
+	end)
+	text({ Text = "Le nombre à droite est la portée à atteindre pour débloquer la zone.", TextColor3 = C.mute, TextSize = 13 }, c)
+
+	c = card(p)
+	local ti = {}
+	for _, t in D.tiers do
+		table.insert(ti, { key = t, name = t, color = TIER_COLOR[t] or C.text })
+	end
+	chips(c, "Raretés", ti, S.tiers, "Toutes les raretés", 4)
+
+	c = card(p)
+	local si = {}
+	for _, a in D.species do
+		table.insert(si, {
+			key = a.key,
+			name = a.name,
+			color = TIER_COLOR[a.tier] or C.text,
+			show = function()
+				if S.species[a.key] then
+					return true
+				end
+				if anySel(S.zones) then
+					return S.zones[tostring(a.zone)] == true
+				end
+				return canReach(D.zones[a.zone].laneZ - 32)
+			end,
+		})
+	end
+	local _
+	_, spRefresh = chips(c, "Animaux précis", si, S.species, "Tous les animaux", 3)
+	text({ Text = "La liste suit les zones choisies au-dessus.", TextColor3 = C.mute, TextSize = 13 }, c)
+end
+
+------------------------------------------------------------ onglet Radar
+do
+	local p = page("Radar")
+	local c = card(p)
+	text({ Text = "Le radar voit les animaux de 6 zones à ta portée sans ouvrir la lunette : les zones que tu as choisies, sinon les plus hautes.", TextColor3 = C.mute, TextSize = 14 }, c)
+	toggle(c, "Tirer seulement les rares", "Le personnage attend, et va à la ligne quand un rare apparaît et qu'il a le temps d'arriver.", "rareOnly", function()
+		St.target = nil
+	end)
+	segment(c, "Rare à partir de", { { "10", "1 sur 10" }, { "25", "1 sur 25" }, { "50", "1 sur 50" }, { "100", "1 sur 100" } }, "rareMin")
+	toggle(c, "Me prévenir quand un rare apparaît", nil, "radarAlert")
+	local g = grid2(c, 2)
+	button(g, "Lancer la chasse aux rares", function()
+		S.autoHunt, S.rareOnly, S.assist = true, true, false
+		St.pausedUntil = 0
+		UI.refresh()
+		save()
+		UI.setOpen(false)
+	end, true)
+	button(g, "Avec entraînement", function()
+		S.autoHunt, S.rareOnly, S.autoTrain, S.assist = true, true, true, false
+		St.pausedUntil = 0
+		UI.refresh()
+		save()
+		UI.setOpen(false)
+	end)
+
+	heading(p, "En ce moment dans les zones")
+	c = card(p)
+	info(c, "Zones surveillées", function()
+		local l = Radar.zones()
+		table.sort(l)
+		return #l > 0 and table.concat(l, ", ") or "Aucune à portée"
+	end)
+	local rows = {}
+	for i = 1, 8 do
+		local row = mk("Frame", { Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1 }, c)
+		local pip = round(mk("Frame", { Size = UDim2.fromOffset(8, 8), Position = UDim2.new(0, 0, 0.5, -4) }, row), 4)
+		local function cell(x, w, right)
+			return text({
+				Text = "",
+				TextSize = 14,
+				Position = UDim2.new(x, x == 0 and 16 or 0, 0, 0),
+				Size = UDim2.new(w, x == 0 and -16 or 0, 1, 0),
+				AutomaticSize = Enum.AutomaticSize.None,
+				TextWrapped = false,
+				TextTruncate = Enum.TextTruncate.AtEnd,
+				TextXAlignment = right and Enum.TextXAlignment.Right or Enum.TextXAlignment.Left,
+			}, row)
+		end
+		rows[i] = { row = row, pip = pip, a = cell(0, 0.42), b = cell(0.42, 0.24), c = cell(0.66, 0.2), d = cell(0.86, 0.14, true) }
+	end
+	table.insert(live, function()
+		if not p.Visible then
+			return
+		end
+		local l = {}
+		for _, a in Radar.list do
+			if Radar.can(a) then
+				local ok, nm = pcall(G.Eggs.shown, a.name)
+				table.insert(l, { a = a, n = (ok and nm or a.name) .. (a.mut and " " .. a.mut or ""), left = math.max(0, Radar.left(a)), o = short(a.odds) })
+			end
+		end
+		table.sort(l, function(x, y)
+			if x.a.odds ~= y.a.odds then
+				return x.a.odds > y.a.odds
+			end
+			return x.a.id < y.a.id
+		end)
+		elevate()
+		for i, w in rows do
+			local x = l[i]
+			w.row.Visible = x ~= nil
+			if x then
+				local rare = x.a.odds >= tonumber(S.rareMin)
+				w.pip.BackgroundColor3 = TIER_COLOR[D.tierOf[x.a.name]] or C.text
+				w.a.Text, w.a.TextColor3 = x.n, rare and C.accent or C.text
+				w.b.Text, w.b.TextColor3 = D.zones[x.a.zone].name, C.mute
+				w.c.Text, w.c.TextColor3 = "1 sur " .. x.o, rare and C.accent or C.mute
+				w.d.Text, w.d.TextColor3 = math.floor(x.left) .. " s", C.mute
+			end
+		end
+	end)
+	text({ Text = "Les 8 plus rares. À droite, le temps avant qu'il quitte le terrain.", TextColor3 = C.mute, TextSize = 13 }, c)
+	UI.radarOpen = function()
+		return p.Visible and win.Visible
+	end
+end
+
+------------------------------------------------------------ onglet Enclos
+do
+	local p = page("Enclos et vente")
+	local c = card(p)
+	toggle(c, "Remplir l'enclos auto", "Pose l'animal capturé et garde toujours les plus rentables.", "autoPen")
+	info(c, "Enclos", function()
+		local eq, max = Pen.info()
+		return eq .. " / " .. max .. " animaux"
+	end)
+	info(c, "Revenu", function()
+		return "$" .. short(lp:GetAttribute("PetIncome") or 0) .. " par seconde", C.ok
+	end)
+
+	heading(p, "Vente")
+	c = card(p)
+	toggle(c, "Vente auto", "Ne vend jamais un animal favori, limité, dans l'enclos, ou meilleur que ceux de l'enclos.", "autoSell")
+	local ti = {}
+	for _, t in D.tiers do
+		table.insert(ti, { key = t, name = t, color = TIER_COLOR[t] or C.text })
+	end
+	chips(c, "Raretés à vendre", ti, S.sellTiers, "Aucune : rien n'est vendu", 4)
+	local mi = {}
+	for _, m in { "Silver", "Gold", "Ruby", "Rainbow", "Frost", "Peppermint" } do
+		table.insert(mi, { key = m, name = m })
+	end
+	chips(c, "Mutations à garder", mi, S.keepMut, "Aucune protégée", 3)
+	toggle(c, "Garder les tailles Huge et plus", nil, "keepBig")
+end
+
+------------------------------------------------------------ onglet Progression
+do
+	local p = page("Progression")
+	local c = card(p)
+	toggle(c, "Entraînement auto", "Marche jusqu'au mannequin et s'entraîne pour augmenter la portée.", "autoTrain", function(on)
+		St.pausedUntil = 0
+		Brain.setPhase(on and "train" or "hunt")
+	end)
+	toggle(c, "Prendre les bulles x2", nil, "autoBoost")
+
+	heading(p, "Alterner chasse et entraînement")
+	c = card(p)
+	text({ Text = "Quand les deux sont actifs, le script chasse, puis s'entraîne, et recommence.", TextColor3 = C.mute, TextSize = 14 }, c)
+	segment(c, "Chasser pendant", { { "1", "1 capture" }, { "3", "3 captures" }, { "5", "5 captures" }, { "10", "10 captures" } }, "huntN")
+	segment(c, "Puis s'entraîner pendant", { { "30", "30 s" }, { "60", "1 min" }, { "180", "3 min" }, { "300", "5 min" } }, "trainS")
+	info(c, "En ce moment", function()
+		local cy = Brain.cycle()
+		if cy then
+			return cy .. (St.phase == "train" and not Hunt.zoneReachable() and " (zones choisies trop loin)" or ""), C.accent
+		end
+		if S.autoHunt and S.rareOnly then
+			return S.autoTrain and "Entraînement, et tir dès qu'un rare passe" or "Attente d'un rare", C.accent
+		end
+		return S.autoHunt and "Chasse seulement" or S.autoTrain and "Entraînement seulement" or "Arrêté"
+	end)
+	local g = grid2(c, 2)
+	button(g, "Lancer l'alternance", function()
+		S.autoHunt, S.autoTrain, S.assist, S.rareOnly = true, true, false, false
+		St.pausedUntil = 0
+		Brain.setPhase("hunt")
+		UI.refresh()
+		save()
+		UI.setOpen(false)
+	end, true)
+	button(g, "Changer maintenant", function()
+		if not Brain.both() then
+			toast("Lance d'abord l'alternance", "warn")
+			return
+		end
+		Brain.setPhase(St.phase == "hunt" and "train" or "hunt")
+		Brain.interrupt()
+	end)
+
+	heading(p, "Achats avec l'argent du jeu")
+	c = card(p)
+	toggle(c, "Améliorer le mannequin", nil, "upDummy")
+	toggle(c, "Acheter la meilleure arme", nil, "upGun")
+	toggle(c, "Agrandir l'enclos", nil, "upPen")
+
+	c = card(p)
+	info(c, "Portée", function()
+		local pts = lp:GetAttribute("ScopePoints") or 0
+		return short(pts)
+	end)
+	info(c, "Prochaine zone", function()
+		local pts = lp:GetAttribute("ScopePoints") or 0
+		for _, z in D.zones do
+			if pts < z.need then
+				return z.name .. " à " .. short(z.need)
+			end
+		end
+		return "Tout est débloqué", C.ok
+	end)
+	info(c, "Mannequin", function()
+		local lv = Up.dummyLevel()
+		local n = G.Station.Levels[lv + 1]
+		return (lv > 0 and G.Station.Levels[lv].Name or "Aucun") .. (n and "  →  " .. n.Name .. " $" .. short(n.Price) or " (max)")
+	end)
+	info(c, "Arme", function()
+		local g = G.Guns.ById[lp:GetAttribute("GunId") or 1]
+		return g and g.Name or "?"
+	end)
+end
+
+------------------------------------------------------------ onglet Événements
+do
+	local p = page("Événements")
+	local c = card(p)
+	toggle(c, "Tirer sur la faille", "Quand la faille s'ouvre et que ta portée suffit, elle passe avant les animaux.", "autoRift")
+	info(c, "Faille", function()
+		local open, t = G.Rift.open()
+		if open then
+			return "Ouverte" .. (type(t) == "number" and ", ferme dans " .. clock(t - now()) or ""), C.accent
+		end
+		return type(t) == "number" and "Dans " .. clock(t - now()) or "Fermée"
+	end)
+	info(c, "Ta portée", function()
+		local r = workspace:FindFirstChild("GoldMineRift")
+		local t = r and r:FindFirstChild("RiftTarget")
+		if not t then
+			return "–"
+		end
+		if canReach(t.Position.Z) then
+			return "Suffisante", C.ok
+		end
+		return "Il faut la zone Snow (" .. short(D.zones[6].need) .. ")", C.warn
+	end)
+
+	c = card(p)
+	toggle(c, "Chasser en priorité pendant la météo", "La météo spéciale augmente les mutations : l'entraînement attend la fin.", "weatherFirst")
+	info(c, "Météo", function()
+		local w = Brain.weather()
+		if w then
+			return type(w) == "table" and (w.Name or w.name or "Active") or tostring(w), C.accent
+		end
+		local n = G.Weather.nextStart()
+		return type(n) == "number" and "Prochaine dans " .. clock(n - now()) or "Calme"
+	end)
+
+	c = card(p)
+	toggle(c, "Pass de Noël auto", "Récupère les paliers gratuits et les quêtes terminées.", "autoPass")
+	info(c, "Pass", function()
+		if not G.Pass.open(now()) then
+			return "Terminé"
+		end
+		local d = HttpService:JSONDecode(lp:GetAttribute("ChristmasPass"))
+		return "Palier " .. G.Pass.tier(d.XP or 0) .. " / " .. G.Pass.Tiers
+	end)
+
+	text({
+		Text = "Pendant un événement mondial (Goblin King, traîneau, course aux armes), le script se met en pause et te laisse jouer. Il reprend tout seul après.",
+		TextColor3 = C.mute,
+		TextSize = 14,
+	}, p)
+end
+
+------------------------------------------------------------ onglet Confort
+do
+	local p = page("Confort")
+	local c = card(p)
+	toggle(c, "Entourer la cible", nil, "marker")
+	toggle(c, "Noms au-dessus des animaux", "Seulement ceux qui correspondent à tes choix.", "labels")
+	toggle(c, "Anti-AFK", nil, "antiAfk")
+
+	heading(p, "Affichage")
+	c = card(p)
+	segment(c, "Appareil", { { "auto", "Automatique" }, { "pc", "PC" }, { "phone", "Téléphone" } }, "device", relayout)
+	segment(c, "Taille du texte", { { "s", "Petite" }, { "m", "Normale" }, { "l", "Grande" } }, "textSize", relayout)
+
+	heading(p, "Marcher vers")
+	c = card(p)
+	local g = grid2(c, 2)
+	local function go(label, fn)
+		button(g, label, function()
+			S.autoHunt, S.autoTrain = false, false
+			UI.refresh()
+			command("Je marche : " .. label, fn)
+		end)
+	end
+	go("Ligne de tir", function()
+		Move.toLine()
+	end)
+	go("Mon enclos", function()
+		Move.to(Spots.front(), 3)
+	end)
+	go("Armurerie", function()
+		Move.to(Spots.pad("GunShop", "GunShopPad", 0), 2)
+	end)
+	go("Vente", function()
+		Move.to(Spots.pad("SellShop", "SellPad", 0), 2)
+	end)
+	text({ Text = "Bouge ton personnage quand tu veux : le script te laisse la main.", TextColor3 = C.mute, TextSize = 13 }, c)
+
+	heading(p, "Cette session")
+	c = card(p)
+	info(c, "Captures", function()
+		return St.catches
+	end)
+	info(c, "Dernière capture", function()
+		return St.last or "–"
+	end)
+	info(c, "Vendus", function()
+		return St.sold
+	end)
+	info(c, "Argent gagné", function()
+		return "$" .. short((lp:GetAttribute("Earned") or 0) - St.startMoney), C.ok
+	end)
+	info(c, "Durée", function()
+		return clock(os.clock() - St.startT)
+	end)
+end
+
+-- fenêtre réduite : une petite barre qui dit ce que fait le script
+local pill = round(mk("TextButton", {
+	Size = UDim2.fromOffset(400, 38),
+	Position = UDim2.new(0.5, 0, 1, -158),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	BackgroundColor3 = C.bg,
+	Text = "",
+	Visible = false,
+}, stage), 19)
+mk("UIStroke", { Color = C.line, Thickness = 1.5 }, pill)
+local pillS = mk("UIScale", {}, pill)
+local function placePill()
+	local v, k = View.screen, View.phone and View.scale or 1
+	pillS.Scale = k
+	local w = 400
+	local x, y = v.X / 2, v.Y - 158
+	if View.phone then
+		-- sous les boutons du haut : loin du joystick, de FIRE, de LEAVE et du saut
+		w = math.min((v.X - 24) / k, 330)
+		y = GuiService:GetGuiInset().Y + 22 * k
+	end
+	if type(S.pill.x) == "number" and type(S.pill.y) == "number" then
+		x, y = S.pill.x * v.X, S.pill.y * v.Y
+	end
+	local hw = w * k / 2
+	pill.Size = UDim2.fromOffset(w, 38)
+	pill.Position = UDim2.fromOffset(math.clamp(x, hw + 4, math.max(hw + 4, v.X - hw - 4)), math.clamp(y, 22, v.Y - 22))
+end
+onLayout(placePill)
+local pillRing = round(mk("Frame", {
+	Size = UDim2.fromOffset(18, 18),
+	Position = UDim2.new(0, 11, 0.5, -9),
+	BackgroundTransparency = 1,
+}, pill), 9)
+mk("UIStroke", { Color = C.accent, Thickness = 2 }, pillRing)
+local pillDot = round(mk("Frame", {
+	Size = UDim2.fromOffset(8, 8),
+	AnchorPoint = Vector2.new(0.5, 0.5),
+	Position = UDim2.fromScale(0.5, 0.5),
+	BackgroundColor3 = C.mute,
+}, pillRing), 4)
+local pillT = text({
+	Size = UDim2.new(1, -52, 1, 0),
+	Position = UDim2.fromOffset(38, 0),
+	AutomaticSize = Enum.AutomaticSize.None,
+	TextWrapped = false,
+	TextTruncate = Enum.TextTruncate.AtEnd,
+	TextSize = 14,
+}, pill)
+local opened = true
+local function setOpen(v)
+	opened = v
+	win.Visible = v
+	pill.Visible = not v
+end
+UI.setOpen = setOpen
+bMin.Activated:Connect(function()
+	setOpen(false)
+end)
+-- glisser la barre la déplace, un simple appui rouvre la fenêtre
+do
+	local drag, from, pos, moved
+	pill.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			drag, from, pos, moved = i, i.Position, pill.Position, false
+		end
+	end)
+	connect(UIS.InputChanged, function(i)
+		if drag and (i.UserInputType == Enum.UserInputType.MouseMovement or i == drag) then
+			local d = i.Position - from
+			if moved or d.Magnitude > 8 then
+				moved = true
+				S.pill = { x = (pos.X.Offset + d.X) / View.screen.X, y = (pos.Y.Offset + d.Y) / View.screen.Y }
+				elevate()
+				placePill()
+			end
+		end
+	end)
+	connect(UIS.InputEnded, function(i)
+		if drag and (i == drag or i.UserInputType == Enum.UserInputType.MouseButton1) then
+			drag = nil
+			if moved then
+				save()
+			end
+		end
+	end)
+	pill.Activated:Connect(function()
+		if not moved then
+			setOpen(true)
+		end
+		moved = false
+	end)
+end
+-- un doigt posé sur l'interface n'est pas un doigt sur le joystick
+function UI.covers(at)
+	for _, o in { win, pill } do
+		if o.Visible then
+			local a, z = o.AbsolutePosition, o.AbsoluteSize
+			local y = at.Y + GuiService:GetGuiInset().Y
+			if at.X >= a.X and at.X <= a.X + z.X and (at.Y >= a.Y and at.Y <= a.Y + z.Y or y >= a.Y and y <= a.Y + z.Y) then
+				return true
+			end
+		end
+	end
+	return false
+end
+connect(UIS.InputBegan, function(i, typed)
+	if i.KeyCode == Enum.KeyCode.RightControl and not UIS:GetFocusedTextBox() then
+		setOpen(not opened)
+	end
+end)
+
+bStop.Activated:Connect(function()
+	for _, k in { "autoHunt", "assist", "autoTrain", "autoSell", "upDummy", "upGun", "upPen", "autoRift", "autoPass" } do
+		S[k] = false
+	end
+	St.abort = true
+	task.delay(0.3, function()
+		St.abort = false
+	end)
+	local h, r = charParts()
+	if h and St.walking then
+		h:MoveTo(r.Position)
+	end
+	St.command = nil
+	UI.refresh()
+	save()
+	toast("Tout est arrêté", "warn")
+end)
+
+------------------------------------------------------------ repères visuels
+local hl = mk("Highlight", {
+	FillTransparency = 1,
+	OutlineColor = C.accent,
+	DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
+	Enabled = false,
+}, gui)
+local tags = {}
+local function tagFor(m, h)
+	local b = mk("BillboardGui", {
+		Adornee = h,
+		Size = UDim2.fromOffset(150, 34),
+		StudsOffsetWorldSpace = Vector3.new(0, h.Size.Y / 2 + 2, 0),
+		AlwaysOnTop = true,
+	}, gui)
+	local ok, n = pcall(G.Eggs.shown, m.Name)
+	local l = text({
+		Text = (ok and n or m.Name) .. "\n" .. (D.tierOf[m.Name] or ""),
+		TextSize = 14,
+		FontFace = F.bold,
+		TextColor3 = TIER_COLOR[D.tierOf[m.Name] or ""] or C.text,
+		TextXAlignment = Enum.TextXAlignment.Center,
+		Size = UDim2.fromScale(1, 1),
+		AutomaticSize = Enum.AutomaticSize.None,
+	}, b)
+	mk("UIStroke", { Thickness = 1.5, Color = C.bg }, l)
+	return b
+end
+
+local n = 0
+local function frame()
+	n += 1
+	elevate()
+	local t = St.target
+	hl.Enabled = S.marker and t ~= nil and t.Parent ~= nil
+	hl.Adornee = hl.Enabled and t or nil
+
+	local keep = {}
+	if S.labels then
+		for _, m in herd() do
+			local h = valid(m)
+			if h and Hunt.wanted(m.Name, h.Position.Z) then
+				keep[m] = true
+				if not tags[m] then
+					tags[m] = tagFor(m, h)
+				end
+			end
+		end
+	end
+	elevate()
+	for m, b in tags do
+		if not keep[m] then
+			b:Destroy()
+			tags[m] = nil
+		end
+	end
+
+	elevate()
+	footL.Text = St.status
+	headL.Text = St.status
+	local busy = S.autoHunt or S.autoTrain or S.assist or S.upDummy or S.upGun or S.upPen
+	dot.BackgroundColor3 = not busy and C.mute or (os.clock() < St.pausedUntil or inEvent()) and C.warn or C.ok
+	-- on dégage l'écran pendant l'animation de capture
+	local scene = inCutscene()
+	elevate()
+	win.Visible = opened and not (St.reveal and scene)
+	pill.Visible = not opened and not scene
+	local cy = Brain.cycle()
+	pillT.Text = (cy and cy .. "  ·  " or "") .. St.status
+	pillDot.BackgroundColor3 = dot.BackgroundColor3
+	if View.phone then
+		headL.Text = (cy and cy .. "  ·  " or "") .. St.status
+	end
+	footR.Text = (cy or St.catches .. " captures") .. "  ·  $" .. short(money())
+	if win.Visible and n % 2 == 0 then
+		for _, f in live do
+			f()
+		end
+	end
+	if n % 25 == 0 then
+		UI.refresh() -- zones débloquées entre-temps
+	end
+	if saveAt and os.clock() > saveAt then
+		saveAt = nil
+		pcall(function()
+			writefile(CFG_FILE, HttpService:JSONEncode(S))
+		end)
+	end
+end
+
+task.spawn(function()
+	while alive do
+		task.wait(0.2)
+		if alive then
+			local ok, err = pcall(frame)
+			if not ok and err ~= St.uiErr then
+				St.uiErr = err
+				warn("[Snipe] affichage : " .. tostring(err))
+			end
+		end
+	end
+end)
+
+------------------------------------------------------------ arrêt propre
+local function unload()
+	if not alive then
+		return
+	end
+	alive = false
+	pcall(Radar.giveBack)
+	for _, c in conns do
+		c:Disconnect()
+	end
+	Hunt.freeZoom()
+	elevate()
+	pcall(function()
+		writefile(CFG_FILE, HttpService:JSONEncode(S))
+	end)
+	local h, r = charParts()
+	if h and St.walking then
+		h:MoveTo(r.Position)
+	end
+	elevate()
+	gui:Destroy()
+end
+stopEvent.Event:Connect(unload)
+bClose.Activated:Connect(unload)
+if type(STATE) == "table" and STATE.onCleanup then
+	STATE.onCleanup(unload)
+end
+
+showTab("Chasse")
+elevate()
+gui.Parent = guiRoot
+relayout()
+connect(stage:GetPropertyChangedSignal("AbsoluteSize"), relayout) -- rotation, fenêtre redimensionnée
+connect(UIS:GetPropertyChangedSignal("TouchEnabled"), relayout)
+connect(UIS:GetPropertyChangedSignal("KeyboardEnabled"), relayout)
+toast(View.phone and "Prêt. Touche – pour réduire la fenêtre." or "Prêt. Ctrl droit pour cacher la fenêtre.", "ok")
